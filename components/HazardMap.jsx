@@ -234,10 +234,11 @@ function placeLabel(place, lng, lat) {
 }
 
 /**
- * One detail map per hazard that is actually present. `items` are
+ * One detail map per hazard that is actually present, as <figure> strings for
+ * the maps grid. `items` are
  * { layerId, label, centre:[lng,lat], half, noteFor(whereLabel) }.
  */
-async function buildDetailMaps(items, seaId, geoRing) {
+async function detailFigures(items, seaId, geoRing) {
   const results = await Promise.all(
     items.map(async (it) => {
       const url = mapImageQuery(it.centre[0], it.centre[1], it.half, [it.layerId], null, true, PDF_DETAIL_PX, seaId, geoRing);
@@ -250,18 +251,55 @@ async function buildDetailMaps(items, seaId, geoRing) {
       return { ...it, dataUrl, note };
     })
   );
-  const ok = results.filter(Boolean);
-  if (!ok.length) return "";
-  const figs = ok
+  return results
+    .filter(Boolean)
     .map(
       (r) =>
         `<figure class="dfig">` +
         `<img width="${PDF_DETAIL_PX}" height="${PDF_DETAIL_PX}" src="${r.dataUrl}" alt="${esc(r.label)} detail"/>` +
         `<figcaption><b>${esc(r.label)}</b><br>${esc(r.note)}</figcaption>` +
         `</figure>`
-    )
-    .join("");
-  return `<section class="detail-page"><h2>Hazard detail maps</h2><div class="dgrid">${figs}</div></section>`;
+    );
+}
+
+/**
+ * The maps section. It starts on its own page, after the summary page that holds
+ * the verdict and the hazard table.
+ *
+ * With close-ups, the overview takes the first cell of the same 2-up grid. Printed
+ * full width it filled most of a page on its own, so a site with two hazards ran
+ * to four half-empty pages. In the grid, the overview and up to three close-ups
+ * share one page. Without close-ups the overview prints full width.
+ */
+function mapsSectionHtml(overviewHtml, overviewNote, detailFigs) {
+  if (!detailFigs.length) {
+    return `<section class="maps-page"><h2>Map</h2>${overviewHtml}<p class="mapnote">${esc(overviewNote)}</p></section>`;
+  }
+  const overview =
+    `<figure class="dfig">${overviewHtml}` +
+    `<figcaption><b>Overview</b><br>${esc(overviewNote)}</figcaption></figure>`;
+  return `<section class="maps-page"><h2>Maps</h2><div class="dgrid">${overview}${detailFigs.join("")}</div></section>`;
+}
+
+/** Local date as 2026-12-09. */
+function isoDay(d = new Date()) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+/**
+ * Title for the app page while a report is open, which Chrome's Save as PDF
+ * uses as the file name. It takes the top-level page title, not the report
+ * iframe's <title>, so without this every report saved as "Norway Hazard Map —
+ * natural-disaster risk for real estate.pdf". Characters that are not allowed in
+ * file names are replaced.
+ */
+function pdfFileTitle(kind, where) {
+  const place = String(where || "")
+    .replace(/[\\/:*?"<>|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  return [kind, place, isoDay()].filter(Boolean).join(", ");
 }
 
 /** Fetch the composite and inline it as a data: URI. Returns null on any failure. */
@@ -341,23 +379,30 @@ td .note{display:block;margin-top:2px;font-size:.78em;color:#6b7280;line-height:
   /* Flat path: a single in-flow bitmap. No position, no aspect-ratio, no
      overflow clip, no stacking context — nothing for the print rasterizer to
      composite incorrectly. width/height attrs on the <img> supply the ratio. */
-  /* Capped in mm, not px: at 760px body width the map would print ~188mm tall
-     and push the hazard table onto its own page, orphaning a single row. */
-  .mapwrap{margin:0 auto 4px;max-width:150mm;break-inside:avoid;page-break-inside:avoid}
+  /* Capped in mm, not px: at 760px body width a full-width map would print
+     ~188mm tall. Full width is only used when there are no close-ups, and at
+     120mm the conditions and sources still fit under it on Letter as well as
+     A4, so a clean site is two pages. At 140mm Letter needed a third. */
+  .mapwrap{margin:0 auto 4px;max-width:120mm;break-inside:avoid;page-break-inside:avoid}
+  .mapnote{font-size:11px;line-height:1.35;color:#4b5563;text-align:center;margin:4px 0 0}
   .mapwrap img.flat{display:block;width:100%;height:auto;border:1px solid #d1d5db}
   /* Degraded path only (pdfMapImageFallback). */
   .mapwrap.stack{position:relative;width:100%;aspect-ratio:1/1;border:1px solid #d1d5db;overflow:hidden;background:#eef2f7}
   .mapwrap.stack img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
   .mapwrap.stack .ov{opacity:.75}
   .mapwrap.stack .dec{position:absolute;inset:0;width:100%;height:100%}
-  /* Per-hazard detail maps: their own page(s), 2-up, each figure kept whole so
-     a row that doesn't fit moves to the next page instead of being sliced. */
-  .detail-page{break-before:page;page-break-before:always}
+  /* Maps after the summary page: overview plus close-ups, 2-up, each figure
+     kept whole so a row that doesn't fit moves to the next page instead of
+     being sliced. */
+  .maps-page{break-before:page;page-break-before:always}
   .dgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:8px}
   .dfig{margin:0;break-inside:avoid;page-break-inside:avoid}
+  .dfig .mapwrap{max-width:none;margin:0}
   .dfig img{display:block;width:100%;height:auto;border:1px solid #d1d5db}
   .dfig figcaption{font-size:11px;line-height:1.35;color:#4b5563;margin-top:4px}
-  /* Context + sources + disclaimer: start a fresh page and stay together. */
+  /* Context + sources + disclaimer stay together, and start a fresh page when
+     there are close-ups. */
+  .tail{break-inside:avoid;page-break-inside:avoid}
   .tail-page{break-before:page;page-break-before:always}
   .tail-page ul,.tail-page h2{break-inside:avoid;page-break-inside:avoid}
   .foot{margin-top:20px;border-top:1px solid #ddd;padding-top:10px;color:#6b7280;font-size:11px;break-inside:avoid;page-break-inside:avoid}
@@ -366,18 +411,24 @@ td .note{display:block;margin-top:2px;font-size:.78em;color:#6b7280;line-height:
   @page{margin:14mm}
   @media print{.band{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
 `;
-// Written as prose rather than a bolded label-and-value list: the list form
-// reads like generated filler, and these five lines are short enough to say
-// plainly.
-const SOURCES_HTML = `<p class="src">
-  Flood zones, landslide and quick-clay zones, avalanche zones and the daily
-  warnings all come from NVE (<a href="https://www.nve.no">nve.no</a> and Varsom).
-  Radon classes come from NGU (<a href="https://www.ngu.no">ngu.no</a>).
-  Earthquake records come from the USGS (<a href="https://earthquake.usgs.gov">earthquake.usgs.gov</a>).
-  Temperature, wind and rainfall come from Open-Meteo (<a href="https://open-meteo.com">open-meteo.com</a>).
-  The base map, addresses and place names come from Kartverket, and the fallback
-  base map uses OpenStreetMap data.
-</p>`;
+/**
+ * Data sources, written as prose rather than a bolded label-and-value list: the
+ * list form reads like generated filler. Each report names only what it shows,
+ * so the area report, which has no warnings or weather, does not credit them.
+ */
+function sourcesHtml({ warnings, weather }) {
+  return (
+    `<p class="src">` +
+    `Flood, landslide, snow avalanche and rock avalanche zones come from NVE (<a href="https://www.nve.no">nve.no</a>)` +
+    (warnings ? `, and the daily warnings from NVE's Varsom service (<a href="https://www.varsom.no">varsom.no</a>)` : "") +
+    `. Statens vegvesen maps the quick-clay areas and NVE publishes them. ` +
+    `Radon classes come from NGU (<a href="https://www.ngu.no">ngu.no</a>), storm surge and sea level rise from ` +
+    `Kartverket, and earthquake records from the USGS (<a href="https://earthquake.usgs.gov">earthquake.usgs.gov</a>). ` +
+    (weather ? `Temperature, wind and rainfall come from Open-Meteo (<a href="https://open-meteo.com">open-meteo.com</a>). ` : "") +
+    `The base map, addresses and place names come from Kartverket (<a href="https://www.kartverket.no">kartverket.no</a>).` +
+    `</p>`
+  );
+}
 /**
  * The report is rendered into an on-page iframe rather than a popup window.
  *
@@ -390,19 +441,20 @@ const SOURCES_HTML = `<p class="src">
  * not the app around it.
  */
 /**
- * `tailHtml` (context) plus sources and the disclaimer are grouped into one
- * block. When detail maps are present that block starts a new page, so the
- * sources list can't end up split with a single orphaned bullet on the last
- * page. Without detail maps it flows normally rather than wasting a page.
+ * Page order: the summary (verdict, hazard table, warnings) on page 1, so the
+ * first page answers the question on its own. Then the maps (`mapsHtml`), which
+ * start a new page. Then `tailHtml` (context) plus sources and the disclaimer as
+ * one block that is never split. When there are close-ups that block starts a
+ * new page too; without them it follows the map if it fits.
  */
-function buildReportHtml({ title, subtitle, locLine, mapHtml, bodyHtml, tailHtml, tailOnNewPage }) {
+function buildReportHtml({ title, subtitle, locLine, summaryHtml, mapsHtml, tailHtml, tailOnNewPage, sources }) {
   return (
     `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>${REPORT_CSS}</style></head><body>` +
     `<div class="band"><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div>` +
-    `<p class="meta">${locLine}</p>${mapHtml}${bodyHtml}` +
-    `<section class="${tailOnNewPage ? "tail-page" : ""}">` +
+    `<p class="meta">${locLine}</p>${summaryHtml}${mapsHtml}` +
+    `<section class="tail${tailOnNewPage ? " tail-page" : ""}">` +
     `${tailHtml || ""}` +
-    `<h2>Data sources</h2>${SOURCES_HTML}` +
+    `<h2>Data sources</h2>${sourcesHtml(sources)}` +
     `<p class="foot">This is a screening report. It does not replace a geotechnical assessment by a qualified engineer. Generated by the Norway Hazard Map.</p>` +
     `</section>` +
     `<script>
@@ -459,6 +511,7 @@ export default function HazardMap() {
   // The built report, shown in an overlay iframe. Null when nothing is open.
   const [report, setReport] = useState(null);
   const reportFrameRef = useRef(null);
+  const pageTitleRef = useRef(null); // the app's own title while a report is open
   const [pdfErr, setPdfErr] = useState("");
   const [zoom, setZoom] = useState(INITIAL_VIEW.zoom);
 
@@ -892,8 +945,23 @@ export default function HazardMap() {
     areaCenterRef.current = null;
   }
 
-  function showReport(title, html) {
+  /**
+   * `fileTitle` becomes the page title while the report is open, because Save
+   * as PDF names the file after it (see pdfFileTitle). It is set here, before
+   * the iframe exists, so it is in place by the time the report's own script
+   * calls print(). closeReport() puts the app's title back.
+   */
+  function showReport(title, html, fileTitle) {
+    if (pageTitleRef.current == null) pageTitleRef.current = document.title;
+    if (fileTitle) document.title = fileTitle;
     setReport({ title, html });
+  }
+  function closeReport() {
+    setReport(null);
+    if (pageTitleRef.current != null) {
+      document.title = pageTitleRef.current;
+      pageTitleRef.current = null;
+    }
   }
 
   /**
@@ -918,8 +986,11 @@ export default function HazardMap() {
       // name the place rather than printing coordinates.
       const sitePlace = query ? null : await fetchPlaceName(risk.lng, risk.lat);
       const loc = query ? esc(query) : esc(areaWhere(sitePlace));
-      // Only draw overlays for hazards actually present, so a clean site never
-      // gets a hazard overlay under a "No mapped hazards" verdict.
+      // Plain text for the file name; coordinates when no place name resolved,
+      // since "an unnamed location" is no use in a file list.
+      const fileWhere = query || (sitePlace ? areaWhere(sitePlace) : `${risk.lat.toFixed(4)} ${risk.lng.toFixed(4)}`);
+      // Close-ups only for hazards actually present, so a clean site never
+      // gets a hazard map under a "No mapped hazards" verdict.
       const present = risk.hazards
         .filter((h) => h.inZone)
         .map((h) => RISK_ID_TO_LAYER[h.id])
@@ -939,17 +1010,25 @@ export default function HazardMap() {
           note: `About ${groundWidthKm(half, risk.lat).toFixed(1)} km across, centred on the site.`,
         };
       });
-      const [dataUrl, detailHtml] = await Promise.all([
-        fetchMapDataUrl(mapImageQuery(risk.lng, risk.lat, halfPoint, present, null, true, PDF_MAP_PX, seaIdRef.current)),
-        buildDetailMaps(detailItems, seaIdRef.current),
+      // The overview is a plain location map. The close-ups beside it show each
+      // hazard. Drawn with overlays as well, the overview came out identical
+      // to the flood close-up at Sandnes (same 12 km extent, and surge does not
+      // draw that wide), so the page showed the same map twice.
+      const [dataUrl, detailFigs] = await Promise.all([
+        fetchMapDataUrl(mapImageQuery(risk.lng, risk.lat, halfPoint, [], null, true, PDF_MAP_PX, seaIdRef.current)),
+        detailFigures(detailItems, seaIdRef.current),
       ]);
       let mapHtml;
       if (dataUrl) {
         mapHtml = flatMapHtml(dataUrl);
       } else {
-        mapHtml = pdfMapImageFallback(risk.lng, risk.lat, halfPoint, present, "pin");
-        setPdfErr("Map composite unavailable — used a basic map.");
+        mapHtml = pdfMapImageFallback(risk.lng, risk.lat, halfPoint, [], "pin");
+        setPdfErr("Map composite unavailable, so the report uses a basic map.");
       }
+      // No claim about what the overview shades: at 12 km several layers are
+      // past their scale gate (snow and surge draw nothing), which is why each
+      // hazard gets its own close-up.
+      const overviewNote = `About ${groundWidthKm(halfPoint, risk.lat).toFixed(0)} km across, centred on the site.`;
       const hazRows = risk.hazards
         .map(
           (h) =>
@@ -985,11 +1064,13 @@ export default function HazardMap() {
           title: "Norway Hazard Map: Site Report",
           subtitle: "Natural hazard screening for one property",
           locLine: `Site: <b>${loc}</b> (${risk.lat.toFixed(5)}, ${risk.lng.toFixed(5)}). Prepared ${esc(reportStamp())}.`,
-          mapHtml,
-          bodyHtml: `${verdict}<h2>Hazard zones</h2><table>${hazRows}</table>${warnHtml}${detailHtml}`,
+          summaryHtml: `${verdict}<h2>Hazard zones</h2><table>${hazRows}</table>${warnHtml}`,
+          mapsHtml: mapsSectionHtml(mapHtml, overviewNote, detailFigs),
           tailHtml: ctx ? `<h2>Conditions and history</h2><ul>${ctx}</ul>` : "",
-          tailOnNewPage: !!detailHtml,
-        })
+          tailOnNewPage: detailFigs.length > 0,
+          sources: { warnings: !!warnHtml, weather: !!(c.weather || c.climate) },
+        }),
+        pdfFileTitle("Site report", fileWhere)
       );
     } finally {
       setPdfBusy(false);
@@ -1044,9 +1125,9 @@ export default function HazardMap() {
           };
         })
         .filter(Boolean);
-      const [dataUrl, detailHtml, centrePlace] = await Promise.all([
+      const [dataUrl, detailFigs, centrePlace] = await Promise.all([
         fetchMapDataUrl(mapImageQuery(center[0], center[1], halfM, [], 1 / 1.15, true)),
-        buildDetailMaps(detailItems, seaIdRef.current, { lng: center[0], lat: center[1], km: area.radius }),
+        detailFigures(detailItems, seaIdRef.current, { lng: center[0], lat: center[1], km: area.radius }),
         fetchPlaceName(center[0], center[1]),
       ]);
       let mapHtml;
@@ -1054,8 +1135,12 @@ export default function HazardMap() {
         mapHtml = flatMapHtml(dataUrl);
       } else {
         mapHtml = pdfMapImageFallback(center[0], center[1], halfM, [], { circleFrac: 1 / 1.15 });
-        setPdfErr("Map composite unavailable — used a basic map.");
+        setPdfErr("Map composite unavailable, so the report uses a basic map.");
       }
+      const overviewNote =
+        `About ${groundWidthKm(halfM, center[1]).toFixed(0)} km across. ` +
+        `The dashed line is the ${area.radius} km circle and the red dot its centre.`;
+      const fileWhere = centrePlace ? areaWhere(centrePlace) : `${center[1].toFixed(4)} ${center[0].toFixed(4)}`;
       const rows = (area.hazards || [])
         .map((h) => {
           const say =
@@ -1086,11 +1171,13 @@ export default function HazardMap() {
             `Centred on <b>${esc(areaWhere(centrePlace))}</b> ` +
             `(${center[1].toFixed(5)}, ${center[0].toFixed(5)}), covering everything within ` +
             `${area.radius} km. Prepared ${esc(reportStamp())}.`,
-          mapHtml,
-          bodyHtml: `<h2>Hazard zones in this area</h2><table>${rows}</table>${detailHtml}`,
+          summaryHtml: `<h2>Hazard zones in this area</h2><table>${rows}</table>`,
+          mapsHtml: mapsSectionHtml(mapHtml, overviewNote, detailFigs),
           tailHtml: ctx ? `<h2>Conditions and history</h2><ul>${ctx}</ul>` : "",
-          tailOnNewPage: !!detailHtml,
-        })
+          tailOnNewPage: detailFigs.length > 0,
+          sources: { warnings: false, weather: false },
+        }),
+        pdfFileTitle(`Area report ${area.radius} km`, fileWhere)
       );
     } finally {
       setPdfBusy(false);
@@ -1480,7 +1567,7 @@ export default function HazardMap() {
             <strong>{report.title}</strong>
             <span className="grow" />
             <button onClick={printReport}>Print / Save as PDF</button>
-            <button className="ghost" onClick={() => setReport(null)}>
+            <button className="ghost" onClick={closeReport}>
               Close
             </button>
           </div>
