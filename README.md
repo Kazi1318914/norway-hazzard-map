@@ -37,8 +37,10 @@ hazard zones fall inside it.
 
 Either report can be exported to PDF. It opens in an overlay and hands itself to
 the browser's print dialog, so Save as PDF is the whole flow and there is no
-pop-up to unblock. The export includes a topographic map of the location and one
-close-up map per hazard that was actually found.
+pop-up to unblock. The first page is the verdict and the hazard table, so it
+answers the question on its own. The maps follow: an overview of the location
+and one close-up per hazard that was actually found. Conditions and data sources
+come last.
 
 Storm surge is scenario driven rather than a single extent. Pick a return period
 and a climate year, and the whole report re-scores against it. A site in Sandnes
@@ -140,6 +142,15 @@ the saved PDF while the same page looks perfect on screen. `api/mapimage`
 flattens the base map, overlays and markers into one opaque PNG, which the
 report then embeds as a data URI. The bug does not reproduce in headless Chrome,
 so a screenshot is not enough to test this.
+
+**Save as PDF names the file after the page, not the report.** The report lives
+in an iframe with its own `<title>`, but Chrome takes the file name from the top
+page, so every report used to save under the app's title. While a report is
+open, the page title is set to something like "Site report, Havnegata 11,
+SANDNES, 2026-12-09", and it is put back when the report closes. To test the
+real print path without clicking through the dialog, start Chrome with
+`--kiosk-printing` and a throwaway profile whose saved print destination is
+Save as PDF. It writes the file straight to disk.
 
 **A flood zone's return period is in the layer name, not its attributes.** The
 `gjentaksinterval` field holds the climate year on the climate-adjusted layer, so
