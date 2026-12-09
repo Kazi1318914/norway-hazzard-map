@@ -6,16 +6,14 @@
 // hazard layers are scale-gated (minScale) and don't render at a 50 km extent —
 // a query intersects the real geometry regardless of zoom.
 import { inNorway } from "../../../lib/norway-border";
-import { SEA_DEFAULT, seaScenario } from "../../../lib/layers";
-
-const NVE = "https://gis3.nve.no/map/rest/services";
+import { NVE_SERVICES, SEA_DEFAULT, seaScenario } from "../../../lib/layers";
 
 // One queryable hazard-polygon layer per map hazard layer.
 const HAZARDS = [
-  { id: "flood", label: "Flood", service: "Mapservices/FlomsoneKart2", layer: 22 }, // Flomsone_200ar
-  { id: "landslide", label: "Landslide & quick-clay", service: "Skredfaresoner3", layer: 7 }, // Skredfaresone_1000
-  { id: "snow", label: "Snow avalanche", service: "SnoskredAktsomhet", layer: 2 }, // S2 aktsomhet
-  { id: "rock", label: "Rock avalanche", service: "Fjellskred1", layer: 8 }, // Faresoner_fjellskred_sammensat
+  { id: "flood", label: "Flood", service: NVE_SERVICES.flood, layer: 22 }, // Flomsone_200ar
+  { id: "landslide", label: "Landslide & quick-clay", service: NVE_SERVICES.landslide, layer: 7 }, // Skredfaresone_1000
+  { id: "snow", label: "Snow avalanche", service: NVE_SERVICES.snow, layer: 2 }, // S2 aktsomhet
+  { id: "rock", label: "Rock avalanche", service: NVE_SERVICES.rock, layer: 8 }, // Faresoner_fjellskred_sammensat
 ];
 
 function toMerc(lng, lat) {
@@ -90,7 +88,7 @@ function circleQueryUrl(h, lng, lat, radiusKm, extra) {
     f: "json",
     ...extra,
   });
-  return `${NVE}/${h.service}/MapServer/${h.layer}/query?${p.toString()}`;
+  return `${h.service}/${h.layer}/query?${p.toString()}`;
 }
 
 /**
@@ -138,9 +136,12 @@ async function countInCircle(h, lng, lat, radiusKm) {
       }),
       focusOf(h, lng, lat, radiusKm),
     ]);
-    const j = await r.json();
+    // A missing service answers 200 with an `error` body and no count. Both
+    // that and an HTTP error leave count null, and present must then be null
+    // too: the card shows null as "Lookup failed", but false as a green tick.
+    const j = r.ok ? await r.json() : {};
     const count = typeof j.count === "number" ? j.count : null;
-    const present = count != null && count > 0;
+    const present = count == null ? null : count > 0;
     return { id: h.id, label: h.label, count, present, focus: present ? focus : null };
   } catch {
     return { id: h.id, label: h.label, count: null, present: null, focus: null };
@@ -224,9 +225,10 @@ async function seaInCircle(lng, lat, radius, scenarioId) {
       }).then((r) => r.text()),
     ]);
     if (hitsRes.status !== "fulfilled") return { ...base, count: null, present: null, focus: null };
+    // An ExceptionReport carries no numberMatched: unknown, not "no surge".
     const m = hitsRes.value.match(/numberMatched="(\d+)"/);
     const count = m ? parseInt(m[1], 10) : null;
-    const present = count != null && count > 0;
+    const present = count == null ? null : count > 0;
     let focus = null;
     if (present && focusRes.status === "fulfilled") {
       const rings = [];
