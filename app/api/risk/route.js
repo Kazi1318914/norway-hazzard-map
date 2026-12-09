@@ -6,11 +6,13 @@
 // index polygon (e.g. "Dekningskart", "Kartleggingsomrade", flood "Analyse-
 // omrade") that only means "this area was assessed" — NOT that a hazard exists.
 // Those are filtered out so we don't report false positives.
+//
+// A lookup that fails must never read as "no hazard". Every source below throws
+// when it cannot give a real answer, and the check then reports itself as
+// unknown (inZone: null) instead of clear.
 
 import { inNorway } from "../../../lib/norway-border";
-import { SEA_DEFAULT, seaScenario } from "../../../lib/layers";
-
-const NVE = "https://gis3.nve.no/map/rest/services";
+import { NVE_SERVICES, SEA_DEFAULT, seaScenario } from "../../../lib/layers";
 
 // Layers that mean "this area was assessed / potentially mappable", not "a
 // hazard exists here". `PotensieltSkredfareOmr` is a near-national polygon that
@@ -23,7 +25,7 @@ const CHECKS = [
   {
     id: "flood",
     label: "Flood",
-    services: ["Mapservices/FlomsoneKart2"],
+    services: [NVE_SERVICES.flood],
     // Only the Flomsone_* polygons are the flood zone itself. The same service
     // also publishes Flomutsatte_bygg_* — the individual BUILDINGS that flood,
     // as points — and those were establishing the verdict on their own. At
@@ -35,11 +37,28 @@ const CHECKS = [
   {
     id: "landslide",
     label: "Landslide & quick-clay",
-    services: ["Skredfaresoner3", "Mapservices/SVV_kvikkleireomrade"],
+    services: [NVE_SERVICES.landslide, NVE_SERVICES.quickClay],
+    // Skredfaresoner3 also returns Pavirkningsomrade, the influence area of a
+    // hazard study. It is square kilometres around zones of a few thousand
+    // square metres, and its name slips past COVERAGE_RE, so on its own it
+    // reported "inside a landslide zone" at points outside every zone (seen at
+    // 4.8973, 61.8348 in Bremanger). Only the zones and the SVV quick-clay
+    // features decide.
+    zoneRe: /^(Skredfaresone_\d+|SVV_Kvikkleire)/i,
   },
-  { id: "snow", label: "Snow avalanche", services: ["SnoskredAktsomhet"] },
-  { id: "rock", label: "Rock avalanche", services: ["Fjellskred1"] },
+  { id: "snow", label: "Snow avalanche", services: [NVE_SERVICES.snow] },
+  { id: "rock", label: "Rock avalanche", services: [NVE_SERVICES.rock] },
 ];
+
+/** ArcGIS JSON, or a throw. A missing service answers HTTP 200 with an
+ *  `error` body, so the status alone proves nothing. */
+async function arcgisJson(url) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error(`http ${res.status}`);
+  const j = await res.json();
+  if (j.error) throw new Error(`arcgis ${j.error.code}: ${j.error.message}`);
+  return j;
+}
 
 async function identify(service, lng, lat) {
   const d = 0.02; // ~1.5–2 km half-window for the pixel-based tolerance
@@ -55,11 +74,9 @@ async function identify(service, lng, lat) {
     returnGeometry: "false",
     f: "json",
   });
-  const res = await fetch(`${NVE}/${service}/MapServer/identify?${p.toString()}`, {
-    signal: AbortSignal.timeout(15000),
-  });
-  const j = await res.json();
-  return j.results || [];
+  const j = await arcgisJson(`${service}/identify?${p.toString()}`);
+  if (!Array.isArray(j.results)) throw new Error("identify answered without results");
+  return j.results;
 }
 
 function distinct(results, key) {
@@ -129,13 +146,13 @@ function detailFor(id, hits, all) {
 // 5 km" at Brattora in Trondheim while 80 quick-clay polygons sat inside that
 // radius, because quick clay lives in a separate service.
 const NEAREST = {
-  flood: [{ service: "Mapservices/FlomsoneKart2", layer: 22 }],
+  flood: [{ service: NVE_SERVICES.flood, layer: 22 }],
   landslide: [
-    { service: "Skredfaresoner3", layer: 7 }, // Skredfaresone_1000
-    { service: "Mapservices/SVV_kvikkleireomrade", layer: 1 }, // SVV_Kvikkleireomr
+    { service: NVE_SERVICES.landslide, layer: 7 }, // Skredfaresone_1000
+    { service: NVE_SERVICES.quickClay, layer: 1 }, // SVV_Kvikkleireomr
   ],
-  snow: [{ service: "SnoskredAktsomhet", layer: 2 }],
-  rock: [{ service: "Fjellskred1", layer: 8 }],
+  snow: [{ service: NVE_SERVICES.snow, layer: 2 }],
+  rock: [{ service: NVE_SERVICES.rock, layer: 8 }],
 };
 const NEAREST_SEARCH_KM = 5;
 
@@ -151,7 +168,8 @@ function segDist(px, py, ax, ay, bx, by) {
 
 /**
  * Ground distance (metres) to the nearest polygon of `spec` within
- * NEAREST_SEARCH_KM, or null if nothing is in range / the lookup failed.
+ * NEAREST_SEARCH_KM, or null if nothing is in range. Throws if the lookup
+ * failed: "nothing within 5 km" is a claim, and a dead service cannot make it.
  *
  * `maxAllowableOffset` is what makes this affordable: these polygons can carry
  * tens of thousands of vertices, and generalising to ~25 m turns a multi-MB
@@ -163,57 +181,57 @@ function segDist(px, py, ax, ay, bx, by) {
  * — at 60 degrees north, by a factor of two.
  */
 async function nearestInLayer(spec, lng, lat) {
-  try {
-    const m = lngLatToMeters(lng, lat);
-    // Search box in mercator units, so it covers NEAREST_SEARCH_KM on the ground.
-    const d = (NEAREST_SEARCH_KM * 1000) / Math.cos((lat * Math.PI) / 180);
-    const p = new URLSearchParams({
-      geometry: `${m.x - d},${m.y - d},${m.x + d},${m.y + d}`,
-      geometryType: "esriGeometryEnvelope",
-      inSR: "3857",
-      spatialRel: "esriSpatialRelIntersects",
-      returnGeometry: "true",
-      outSR: "3857",
-      maxAllowableOffset: "25",
-      resultRecordCount: "60",
-      outFields: "",
-      f: "json",
-    });
-    const r = await fetch(`${NVE}/${spec.service}/MapServer/${spec.layer}/query?${p.toString()}`, {
-      signal: AbortSignal.timeout(15000),
-    });
-    const j = await r.json();
-    const feats = j.features || [];
-    let best = Infinity;
-    for (const f of feats) {
-      const rings = (f.geometry && f.geometry.rings) || [];
-      for (const ring of rings) {
-        for (let i = 1; i < ring.length; i++) {
-          const a = ring[i - 1];
-          const b = ring[i];
-          if (!isFinite(a[0]) || !isFinite(b[0])) continue;
-          const dist = segDist(m.x, m.y, a[0], a[1], b[0], b[1]);
-          if (dist < best) best = dist;
-        }
+  const m = lngLatToMeters(lng, lat);
+  // Search box in mercator units, so it covers NEAREST_SEARCH_KM on the ground.
+  const d = (NEAREST_SEARCH_KM * 1000) / Math.cos((lat * Math.PI) / 180);
+  const p = new URLSearchParams({
+    geometry: `${m.x - d},${m.y - d},${m.x + d},${m.y + d}`,
+    geometryType: "esriGeometryEnvelope",
+    inSR: "3857",
+    spatialRel: "esriSpatialRelIntersects",
+    returnGeometry: "true",
+    outSR: "3857",
+    maxAllowableOffset: "25",
+    resultRecordCount: "60",
+    outFields: "",
+    f: "json",
+  });
+  const j = await arcgisJson(`${spec.service}/${spec.layer}/query?${p.toString()}`);
+  if (!Array.isArray(j.features)) throw new Error("query answered without features");
+  let best = Infinity;
+  for (const f of j.features) {
+    const rings = (f.geometry && f.geometry.rings) || [];
+    for (const ring of rings) {
+      for (let i = 1; i < ring.length; i++) {
+        const a = ring[i - 1];
+        const b = ring[i];
+        if (!isFinite(a[0]) || !isFinite(b[0])) continue;
+        const dist = segDist(m.x, m.y, a[0], a[1], b[0], b[1]);
+        if (dist < best) best = dist;
       }
     }
-    if (!isFinite(best)) return null;
-    const ground = best * Math.cos((lat * Math.PI) / 180);
-    return ground <= NEAREST_SEARCH_KM * 1000 ? ground : null;
-  } catch {
-    return null;
   }
+  if (!isFinite(best)) return null;
+  const ground = best * Math.cos((lat * Math.PI) / 180);
+  return ground <= NEAREST_SEARCH_KM * 1000 ? ground : null;
 }
 
-/** Closest of several layers, or null when none has anything in range. */
+/**
+ * Closest of several layers: { m } with m null when none has anything in
+ * range, or { failed: true } when any layer could not be asked. A partial
+ * answer is not reported as the nearest, since the silent layer may hold a
+ * closer zone.
+ */
 async function nearestZoneM(specs, lng, lat) {
-  const all = await Promise.all(specs.map((sp) => nearestInLayer(sp, lng, lat)));
-  const found = all.filter((v) => v != null);
-  return found.length ? Math.min(...found) : null;
+  const got = await Promise.allSettled(specs.map((sp) => nearestInLayer(sp, lng, lat)));
+  if (got.some((g) => g.status === "rejected")) return { failed: true, m: null };
+  const found = got.map((g) => g.value).filter((v) => v != null);
+  return { failed: false, m: found.length ? Math.min(...found) : null };
 }
 
 /** "about 400 m away" / "about 2.3 km away" — rounded, never falsely precise. */
-function nearestPhrase(metres) {
+function nearestPhrase({ failed, m: metres }) {
+  if (failed) return "The distance to the nearest mapped zone could not be measured.";
   if (metres == null) return `Nothing mapped within ${NEAREST_SEARCH_KM} km.`;
   if (metres < 950) return `The nearest mapped zone is about ${Math.max(10, Math.round(metres / 10) * 10)} m away.`;
   return `The nearest mapped zone is about ${(metres / 1000).toFixed(1)} km away.`;
@@ -228,6 +246,20 @@ function nearestPhrase(metres) {
 // ---------------------------------------------------------------------------
 const KV_STORMFLO = "https://wms.geonorge.no/skwms1/wms.stormflo_havniva";
 
+/**
+ * GetFeatureInfo GML from a MapServer WMS, or a throw. Kartverket and NGU both
+ * wrap every real answer, empty or not, in <msGMLOutput>. Errors arrive as HTTP
+ * 400 or as a 200 ServiceExceptionReport, and either one used to parse as "no
+ * features here", which the checks then reported as no hazard.
+ */
+async function gmlText(url) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  if (!res.ok) throw new Error(`http ${res.status}`);
+  const t = await res.text();
+  if (!t.includes("<msGMLOutput")) throw new Error("not a GetFeatureInfo answer");
+  return t;
+}
+
 async function fetchSeaLevel(lng, lat, scenarioId) {
   const sc = seaScenario(scenarioId);
   const base = { id: "sea-level", label: "Storm surge & sea level" };
@@ -239,7 +271,7 @@ async function fetchSeaLevel(lng, lat, scenarioId) {
       `&layers=${sc.id}&query_layers=${sc.id}&crs=EPSG:3857` +
       `&bbox=${m.x - d},${m.y - d},${m.x + d},${m.y + d}` +
       `&width=101&height=101&i=50&j=50&info_format=application/vnd.ogc.gml&feature_count=5`;
-    const t = await (await fetch(u, { signal: AbortSignal.timeout(15000) })).text();
+    const t = await gmlText(u);
     const levels = [...t.matchAll(/<vannstandovernn2000>(-?\d+)<\/vannstandovernn2000>/g)].map((x) =>
       parseInt(x[1], 10)
     );
@@ -398,7 +430,7 @@ async function fetchRadon(lng, lat) {
       `https://geo.ngu.no/mapserver/RadonWMS2?service=WMS&version=1.1.1&request=GetFeatureInfo` +
       `&layers=Radon_aktsomhet&query_layers=Radon_aktsomhet&srs=EPSG:3857&bbox=${bbox}` +
       `&width=101&height=101&x=50&y=50&info_format=application/vnd.ogc.gml`;
-    const t = await (await fetch(u, { signal: AbortSignal.timeout(15000) })).text();
+    const t = await gmlText(u);
     // Every area gets a class: aktsomhetgrad 0=Usikker, 1=Moderat til lav,
     // 2=Høy, 3=Særlig høy. Only 2–3 (høy) are an actual radon concern — being
     // inside a "moderat til lav" (1) or "usikker" (0) polygon is NOT a hazard.
@@ -420,7 +452,7 @@ async function fetchRadon(lng, lat) {
       severity: elevated ? "high" : "none",
     };
   } catch {
-    return { id: "radon", label: "Radon", inZone: null, detail: "Lookup failed.", severity: "unknown" };
+    return { id: "radon", label: "Radon", inZone: null, detail: "Lookup failed (NGU not reachable).", severity: "unknown" };
   }
 }
 
@@ -492,20 +524,36 @@ export async function GET(request) {
   const hazardsP = Promise.all(
     CHECKS.map(async (c) => {
       try {
-        const perSvc = await Promise.all(
-          c.services.map(async (s) => (await identify(s, lng, lat).catch(() => [])).map((r) => ({ ...r, _svc: s })))
-        );
-        const all = perSvc.flat();
+        const settled = await Promise.allSettled(c.services.map((s) => identify(s, lng, lat)));
+        const all = [];
+        let failed = 0;
+        settled.forEach((r, i) => {
+          if (r.status === "fulfilled") all.push(...r.value.map((x) => ({ ...x, _svc: c.services[i] })));
+          else failed++;
+        });
         const named = (r) => String(r.layerName || "").trim();
         const hits = all.filter((r) => !COVERAGE_RE.test(named(r)) && (!c.zoneRe || c.zoneRe.test(named(r))));
-        const inZone = hits.length > 0;
-        if (inZone) {
+        // A hit from one source stands even if another source failed.
+        if (hits.length > 0) {
           return { id: c.id, label: c.label, inZone: true, detail: detailFor(c.id, hits, all), severity: "high" };
+        }
+        // No hit, but not every source answered: that is not a clear.
+        if (failed) {
+          return {
+            id: c.id,
+            label: c.label,
+            inZone: null,
+            detail:
+              failed === c.services.length
+                ? "Lookup failed (NVE not reachable)."
+                : "Only partly checked. One of the NVE sources did not answer, so a zone could be missed.",
+            severity: "unknown",
+          };
         }
         // Clear of the zone — say how clear. Distance is what turns "not in a
         // flood zone" into something a buyer can act on.
         const specs = NEAREST[c.id];
-        const nearestM = specs ? await nearestZoneM(specs, lng, lat) : null;
+        const nearest = specs ? await nearestZoneM(specs, lng, lat) : null;
         // Dropping the buildings layer from the verdict should not drop the
         // signal. The two datasets genuinely disagree in places: at Drammen a
         // flood-exposed building sits within 50 m of a point whose nearest
@@ -518,12 +566,12 @@ export async function GET(request) {
           inZone: false,
           detail:
             `No mapped ${c.label.toLowerCase()} hazard at this point.` +
-            (specs ? ` ${nearestPhrase(nearestM)}` : "") +
+            (nearest ? ` ${nearestPhrase(nearest)}` : "") +
             (exposed
               ? " NVE separately records flood-exposed buildings at this spot, so the local flood study is worth reading even though no zone reaches it."
               : ""),
           severity: "none",
-          nearestM,
+          nearestM: nearest ? nearest.m : null,
           exposedBuildings: exposed || undefined,
         };
       } catch (e) {
@@ -545,12 +593,16 @@ export async function GET(request) {
 
   const hazards = [...nveHazards, radon, sea];
   const hitCount = hazards.filter((h) => h.inZone === true).length;
+  // "clear" is only earned when every check answered. Otherwise the verdict is
+  // "incomplete", and the client says how many checks are missing.
+  const unknownCount = hazards.filter((h) => h.inZone === null).length;
   return Response.json({
     lng,
     lat,
     hazards,
-    overall: hitCount > 0 ? "at-risk" : "clear",
+    overall: hitCount > 0 ? "at-risk" : unknownCount > 0 ? "incomplete" : "clear",
     hitCount,
+    unknownCount,
     warnings,
     context: { weather, climate, quakes },
   });

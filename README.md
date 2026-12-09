@@ -57,7 +57,7 @@ implying the site is safe.
 
 | Layer | Source |
 | --- | --- |
-| Flood zones, landslide and quick clay, snow avalanche, rock avalanche | NVE (`gis3.nve.no`) |
+| Flood zones, landslide and quick clay, snow avalanche, rock avalanche | NVE (`kart.nve.no`, `gis3.nve.no`) |
 | Radon susceptibility | NGU (`geo.ngu.no`) |
 | Storm surge and sea level rise | Kartverket (`wms.geonorge.no`, `wfs.geonorge.no`) |
 | Daily flood and landslide warnings | NVE Varsom (`api01.nve.no`) |
@@ -91,16 +91,31 @@ To add or fix a hazard layer, `lib/layers.js` is the only file you need.
 
 These cost me real time, so they are written down.
 
-**Use `gis3.nve.no/map/rest/services`.** Plenty of tutorials point at
+**NVE moves services between servers, and a missing one still answers 200.**
+NVE's maps are split between `kart.nve.no/enterprise/rest/services` and
+`gis3.nve.no/map/rest/services`. In late 2026 the landslide, snow avalanche and
+rock avalanche services left gis3, which now answers HTTP 200 with
+`{"error":{"code":404,"message":"Service not found"}}` in the body. Check for that
+`error` field, not the status. Every NVE URL the app uses is in `NVE_SERVICES` in
+`lib/layers.js`, so the next move is a one-line fix. Older tutorials point at
 `nve.geodataonline.no`, which no longer resolves at all.
+
+**A failed lookup is not a clear.** Taken at face value, that 200 reads as "no
+hazard here", and it made the live site call snow avalanche zones clear. So every
+check throws when it cannot get a real answer, reports itself as unknown, and
+turns the verdict into "not cleared" instead of "no hazards". The surge and radon
+WMS services need the same care: an error comes back as a 400 or as a 200
+`ServiceExceptionReport`, while a real answer, even an empty one, is wrapped in
+`<msGMLOutput>`.
 
 **NVE sublayers are invisible by default.** Most hazard MapServers ship with
 every sublayer set to `defaultVisibility=false`, so an `export` request renders
-a blank PNG unless you pass `layers=show:<ids>`. Only `Skredfaresoner3` works
-without it.
+a blank PNG unless you pass `layers=show:<ids>`. `Skredfaresoner3` renders
+without it, but then it also draws its study-area outlines, which look like
+hazards on a map, so it gets an explicit list too.
 
-**NVE layers are scale gated.** Flood stops drawing above 1:160 000 and snow
-avalanche above 1:80 000, so a wide extent returns an empty image even where
+**NVE layers are scale gated.** Flood and landslide stop drawing above 1:160 000
+and snow avalanche above 1:80 000, so a wide extent returns an empty image even where
 the data exists. Two consequences: the map hides those layers until you zoom in,
 and the PDF close-ups shrink their own extent until they clear the threshold.
 For counting zones across an area, query the features instead of measuring
@@ -110,7 +125,9 @@ pixels, since a query ignores scale entirely.
 (`Dekningskart`, `Kartleggingsomrade`, `Analyseomrade`, `PotensieltSkredfareOmr`)
 that only mean "somebody surveyed here". `PotensieltSkredfareOmr` covers most of
 the country including open sea. Counting those makes every click report an
-avalanche risk.
+avalanche risk. `Skredfaresoner3` also has `Pavirkningsomrade`, a study's
+influence area, which spans square kilometres around zones of a few thousand
+square metres. So the landslide check only counts `Skredfaresone_*` layers.
 
 **Radon needs the class, not the presence.** Every square metre of Norway sits
 in some radon polygon. Only `aktsomhetgrad` 2 and 3 (Høy, Særlig høy) are worth

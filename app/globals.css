@@ -182,6 +182,9 @@ body {
 .risk-head.ok {
   color: #15803d;
 }
+.risk-head.unk {
+  color: #b45309;
+}
 
 .risk-list {
   list-style: none;

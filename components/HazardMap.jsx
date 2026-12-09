@@ -183,6 +183,17 @@ function plural(n, word) {
 }
 
 /**
+ * Icon cell for a report row. `found` is true, false, or null when the lookup
+ * failed. Null must not get the green tick: a printed report that ticks a check
+ * which never ran reads as a clean bill of health.
+ */
+function pdfIconCell(found) {
+  if (found === true) return `<td class="ic hit">&#9888;</td>`;
+  if (found === null || found === undefined) return `<td class="ic unk">?</td>`;
+  return `<td class="ic ok">&#10003;</td>`;
+}
+
+/**
  * Readable location for a report header: "Fretheim, Aurland". Adds the
  * municipality when it differs from the place name, and degrades to just the
  * municipality, or to nothing, when the name lookup comes back empty.
@@ -316,11 +327,12 @@ td .note{display:block;margin-top:2px;font-size:.78em;color:#6b7280;line-height:
   .meta{color:#6b7280;font-size:12px;margin:0 0 14px}
   h2{font-size:14px;margin:22px 0 8px;border-bottom:2px solid #e5e7eb;padding-bottom:4px}
   .verdict{font-size:16px;font-weight:700;margin:6px 0 10px}
-  .verdict.bad{color:#b91c1c} .verdict.ok{color:#15803d}
+  .verdict.bad{color:#b91c1c} .verdict.ok{color:#15803d} .verdict.unk{color:#b45309}
+  .verdict-note{margin:-6px 0 10px;font-size:12.5px;color:#4b5563}
   /* Safety net: a hazard table must move whole rather than orphan one row. */
   table{border-collapse:collapse;width:100%;break-inside:avoid;page-break-inside:avoid}
   td{border-bottom:1px solid #eee;padding:7px 6px;vertical-align:top;font-size:12.5px}
-  td.ic{width:20px} td.ic.hit{color:#b91c1c} td.ic.ok{color:#15803d}
+  td.ic{width:20px} td.ic.hit{color:#b91c1c} td.ic.ok{color:#15803d} td.ic.unk{color:#b45309;font-weight:700}
   td.lab{font-weight:600;white-space:nowrap}
   ul{margin:6px 0;padding-left:18px} li{margin:2px 0;font-size:12.5px}
   .src{font-size:12px;line-height:1.5;color:#374151;margin:6px 0 0;max-width:60em}
@@ -941,7 +953,7 @@ export default function HazardMap() {
       const hazRows = risk.hazards
         .map(
           (h) =>
-            `<tr><td class="ic ${h.inZone ? "hit" : "ok"}">${h.inZone ? "&#9888;" : "&#10003;"}</td><td class="lab">${esc(h.label)}</td><td>${esc(h.detail)}` +
+            `<tr>${pdfIconCell(h.inZone)}<td class="lab">${esc(h.label)}</td><td>${esc(h.detail)}` +
             `${h.note ? `<span class="note">${esc(h.note)}</span>` : ""}</td></tr>`
         )
         .join("");
@@ -958,9 +970,14 @@ export default function HazardMap() {
         c.climate ? `<li>Rainfall over the past year: ${esc(c.climate)}</li>` : "",
         c.quakes ? `<li>Earthquakes nearby: ${esc(c.quakes)}</li>` : "",
       ].join("");
+      const unk = risk.unknownCount || 0;
       const verdict =
         risk.overall === "at-risk"
-          ? `<div class="verdict bad">&#9888; This site falls inside ${risk.hitCount} mapped hazard zone${risk.hitCount > 1 ? "s" : ""}</div>`
+          ? `<div class="verdict bad">&#9888; This site falls inside ${risk.hitCount} mapped hazard zone${risk.hitCount > 1 ? "s" : ""}</div>` +
+            (unk ? `<p class="verdict-note">${plural(unk, "other check")} could not be completed.</p>` : "")
+          : risk.overall === "incomplete"
+          ? `<div class="verdict unk">? Not cleared: ${plural(unk, "check")} could not be completed</div>` +
+            `<p class="verdict-note">The checks that ran found nothing, but this site has not been fully screened.</p>`
           : `<div class="verdict ok">&#10003; No mapped hazard zone covers this site</div>`;
       showReport(
         "Site report",
@@ -1048,7 +1065,7 @@ export default function HazardMap() {
               ? `${plural(h.count, "mapped zone")} overlap this area.`
               : "Nothing mapped in this area.";
           return (
-            `<tr><td class="ic ${h.present ? "hit" : "ok"}">${h.present ? "&#9888;" : "&#10003;"}</td>` +
+            `<tr>${pdfIconCell(h.present)}` +
             `<td class="lab">${esc(h.label)}</td><td>${say}` +
             `${h.note ? `<span class="note">${esc(h.note)}</span>` : ""}</td></tr>`
           );
@@ -1333,9 +1350,16 @@ export default function HazardMap() {
             <p className="risk-status">📍 Outside Norway — this map only covers Norwegian hazard data.</p>
           ) : (
             <>
-              <div className={"risk-head " + (risk.overall === "at-risk" ? "bad" : "ok")}>
+              <div
+                className={
+                  "risk-head " + (risk.overall === "at-risk" ? "bad" : risk.overall === "incomplete" ? "unk" : "ok")
+                }
+              >
                 {risk.overall === "at-risk"
-                  ? `⚠️ ${risk.hitCount} hazard${risk.hitCount > 1 ? "s" : ""} at this location`
+                  ? `⚠️ ${risk.hitCount} hazard${risk.hitCount > 1 ? "s" : ""} at this location` +
+                    (risk.unknownCount ? `, ${plural(risk.unknownCount, "check")} failed` : "")
+                  : risk.overall === "incomplete"
+                  ? `? Not cleared: ${plural(risk.unknownCount || 0, "check")} could not run`
                   : "✓ No mapped hazards at this location"}
               </div>
               {!riskMin && (
