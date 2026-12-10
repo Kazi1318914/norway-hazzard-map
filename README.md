@@ -101,6 +101,7 @@ components/MapReadouts.jsx zoom meter and cursor readout
 components/Icon.jsx        the sidebar's line icons
 lib/layers.js              every layer definition lives here
 lib/elevation.js           height lookup and how to word it
+lib/controls.js            one known-positive point per data source
 lib/norway-border.js       offline point-in-polygon border check
 ```
 
@@ -126,6 +127,20 @@ turns the verdict into "not cleared" instead of "no hazards". The surge and rado
 WMS services need the same care: an error comes back as a 400 or as a 200
 `ServiceExceptionReport`, while a real answer, even an empty one, is wrapped in
 `<msGMLOutput>`.
+
+**An overloaded server can answer "nothing here" too.** On 10 December 2026 the
+live site said Havnegata 11 in Sandnes had no flood hazard and nothing mapped
+within 5 km, though it sits inside a 200-year flood zone. NVE's gis3 server was
+struggling, and both the identify and the distance query came back as valid JSON
+with empty lists, which none of the checks above can catch. So every source has
+a control point in `lib/controls.js`: a place well inside one of its own zones,
+such as the Glomma at Elverum for flood. Before a check reports clear, it asks
+the same service the same question about its control point, and if that comes
+back empty as well, the check reports "not cleared" instead. The extra request
+only happens when the answer would otherwise be clear, and for the NVE checks it
+runs alongside the distance lookup, so it adds no wait. If a provider ever
+redraws a zone so a control point falls outside it, that check turns "not
+cleared" everywhere, which is loud rather than wrong.
 
 **NVE sublayers are invisible by default.** Most hazard MapServers ship with
 every sublayer set to `defaultVisibility=false`, so an `export` request renders
@@ -160,9 +175,10 @@ for Mjøsa), and `dybdekurver` is the sea floor, so the Oslofjord comes back as
 -92.9. Printed raw, that reads "92.9 m below sea level" for open water. Outside
 Norway, and on Svalbard, `z` is null, and the answer is still a 200.
 
-**Radon needs the class, not the presence.** Every square metre of Norway sits
+**Radon needs the class, not the presence.** Every piece of land in Norway sits
 in some radon polygon. Only `aktsomhetgrad` 2 and 3 (Høy, Særlig høy) are worth
-flagging.
+flagging. Water has no polygon at all, so Mjøsa or a fjord answers empty for
+real, which is why the radon check needs its control point too.
 
 **PDF maps are composited on the server for a reason.** Chrome's print
 rasterizer can render a translucent, rounded, transformed overlay as its own
