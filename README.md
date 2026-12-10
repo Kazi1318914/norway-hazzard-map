@@ -32,6 +32,11 @@ When a hazard misses, the report says by how much. "No flood zone here" and "no
 flood zone here, the nearest is 350 m away" are very different facts about a
 plot, and only one of them is worth acting on.
 
+The result opens in a card beside the map rather than over it, so the spot you
+clicked stays in view, and the hazards that were found are listed first. On a
+small screen the card slides up from the bottom instead, and the sidebar folds
+away to make room.
+
 Switch to Area mode to drop a circle of up to 50 km and count how many mapped
 hazard zones fall inside it.
 
@@ -91,6 +96,7 @@ app/
   api/weather/       radar frame list
   api/earthquakes/   quake history
 components/HazardMap.jsx   the map, the UI, and the PDF builder
+components/ResultCards.jsx the point and area result cards
 components/MapReadouts.jsx zoom meter and cursor readout
 components/Icon.jsx        the sidebar's line icons
 lib/layers.js              every layer definition lives here

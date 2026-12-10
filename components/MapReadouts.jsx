@@ -67,7 +67,7 @@ export function ZoomMeter({ map, gated }) {
   );
 }
 
-function coordText(lng, lat) {
+export function coordText(lng, lat) {
   const ns = lat >= 0 ? "N" : "S";
   const ew = lng >= 0 ? "E" : "W";
   return `${Math.abs(lat).toFixed(5)} ${ns}, ${Math.abs(lng).toFixed(5)} ${ew}`;
