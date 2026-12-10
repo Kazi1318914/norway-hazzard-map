@@ -8,6 +8,7 @@ import { HAZARD_LAYERS, BASEMAPS, INITIAL_VIEW, SEA_DEFAULT, SEA_GROUPS, seaScen
 import { heightPhrase } from "../lib/elevation";
 import { PortalControl, ZoomMeter, CursorReadout } from "./MapReadouts";
 import Icon from "./Icon";
+import { RiskCard, AreaCard } from "./ResultCards";
 
 const WEATHER_BEFORE = HAZARD_LAYERS[0]?.id; // overlays sit under hazard polygons
 const QUAKE_STEPS = 200;
@@ -15,6 +16,12 @@ const SPEED = { quakes: 45, snow: 700, radar: 450 }; // ms per timeline tick
 const PANEL_KEY = "nhm-panel-open"; // localStorage: "1" open, "0" closed
 const NARROW_QUERY = "(max-width: 640px)"; // keep in step with globals.css
 const isNarrow = () => typeof window !== "undefined" && window.matchMedia(NARROW_QUERY).matches;
+// Up to here the result card is a bottom sheet and the open sidebar leaves
+// little map, so a new result folds the sidebar away (keep in step with CSS).
+const COMPACT_QUERY = "(max-width: 960px)";
+const isCompact = () => typeof window !== "undefined" && window.matchMedia(COMPACT_QUERY).matches;
+const CARD_WIDTH = 384; // .rcard width and right offset in globals.css
+const CARD_RIGHT = 52;
 
 function gibsSnowUrl(date) {
   const d = date || new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10);
@@ -793,9 +800,10 @@ export default function HazardMap() {
     if (fly) map.flyTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), 13), duration: 1200 });
     if (!markerRef.current) markerRef.current = new maplibregl.Marker({ color: "#dc2626" });
     markerRef.current.setLngLat([lng, lat]).addTo(map);
-    // On a phone the open panel and the result card would cover the whole map.
-    // Not saved, so the panel's remembered state stays the user's own choice.
-    if (isNarrow()) setPanelOpen(false);
+    // On a small screen the open panel and the result card would cover most of
+    // the map, the marker included. Not saved, so the panel's remembered state
+    // stays the user's own choice.
+    if (isCompact()) setPanelOpen(false);
     setRiskMin(false);
     setRisk({ loading: true, lng, lat });
     try {
@@ -849,8 +857,30 @@ export default function HazardMap() {
         [lng - dLng, lat - dLat],
         [lng + dLng, lat + dLat],
       ],
-      { padding: 60, maxZoom: 14, duration: 700 }
+      { padding: framePadding(), maxZoom: 14, duration: 700 }
     );
+  }
+  /**
+   * Room to leave around the circle so the result card, and the sidebar when it
+   * is open, do not sit on top of it. Measured from the page rather than from
+   * state, because the map's click handler holds the state of its first render.
+   * Falls back to an even margin when the gaps would leave too little map.
+   */
+  function framePadding() {
+    const m = 40;
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+    let pad;
+    if (isCompact()) {
+      // Bottom sheet, up to 46% of the height (globals.css). The panel folds.
+      pad = { top: 70, bottom: Math.round(h * 0.46) + 24, left: 30, right: 30 };
+    } else {
+      const panel = document.querySelector(".panel:not(.collapsed)");
+      const left = panel ? panel.getBoundingClientRect().right : 0;
+      pad = { top: m, bottom: m, left: left + m, right: CARD_RIGHT + CARD_WIDTH + m };
+    }
+    const ok = w - pad.left - pad.right >= 160 && h - pad.top - pad.bottom >= 160;
+    return ok ? pad : 60;
   }
 
   // ---- init map once ----
@@ -882,7 +912,7 @@ export default function HazardMap() {
       if (modeRef.current === "area") {
         const c = [e.lngLat.lng, e.lngLat.lat];
         areaCenterRef.current = c;
-        if (isNarrow()) setPanelOpen(false);
+        if (isCompact()) setPanelOpen(false);
         setAreaMin(false);
         drawCircle(c, areaRadiusRef.current);
         fitCircle(c, areaRadiusRef.current);
@@ -1317,7 +1347,7 @@ export default function HazardMap() {
   }
 
   return (
-    <div className="app">
+    <div className={"app" + (panelOpen ? " panel-open" : "")}>
       <div ref={mapContainer} className="map" />
 
       <aside className={"panel" + (panelOpen ? "" : " collapsed")} aria-label="Map controls">
@@ -1609,157 +1639,28 @@ export default function HazardMap() {
       </aside>
 
       {risk && (
-        <div className={"risk-card" + (riskMin ? " minimized" : "")}>
-          <div className="risk-controls">
-            {!risk.loading && !risk.error && !risk.outside && (
-              <button className="risk-btn" onClick={exportPdf} disabled={pdfBusy} title="Export as PDF">
-                {pdfBusy ? <><span className="spinner dark" />PDF</> : "⤓ PDF"}
-              </button>
-            )}
-            <button
-              className="risk-btn"
-              onClick={() => setRiskMin((m) => !m)}
-              title={riskMin ? "Expand" : "Minimize"}
-            >
-              {riskMin ? "▢" : "—"}
-            </button>
-            <button className="risk-btn" onClick={closeRisk} title="Close">
-              ×
-            </button>
-          </div>
-          {risk.loading ? (
-            <p className="risk-status">
-              <span className="spinner dark" /> Checking hazards at {risk.lat.toFixed(4)}, {risk.lng.toFixed(4)}…
-            </p>
-          ) : risk.error ? (
-            <p className="risk-status">Lookup failed — try clicking again.</p>
-          ) : risk.outside ? (
-            <p className="risk-status">📍 Outside Norway — this map only covers Norwegian hazard data.</p>
-          ) : (
-            <>
-              <div
-                className={
-                  "risk-head " + (risk.overall === "at-risk" ? "bad" : risk.overall === "incomplete" ? "unk" : "ok")
-                }
-              >
-                {risk.overall === "at-risk"
-                  ? `⚠️ ${risk.hitCount} hazard${risk.hitCount > 1 ? "s" : ""} at this location` +
-                    (risk.unknownCount ? `, ${plural(risk.unknownCount, "check")} failed` : "")
-                  : risk.overall === "incomplete"
-                  ? `? Not cleared: ${plural(risk.unknownCount || 0, "check")} could not run`
-                  : "✓ No mapped hazards at this location"}
-              </div>
-              {!riskMin && (
-                <>
-              <ul className="risk-list">
-                {risk.hazards.map((h) => (
-                  <li key={h.id} className={h.inZone === true ? "hit" : h.inZone === null ? "unk" : "clear"}>
-                    <span className="ic">{h.inZone === true ? "⚠️" : h.inZone === null ? "—" : "✓"}</span>
-                    <span>
-                      <strong>{h.label}.</strong> {h.detail}
-                      {h.note && <em className="haz-note">{h.note}</em>}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-              {risk.warnings && (risk.warnings.flood || risk.warnings.landslide) && (
-                <div className="risk-warn">
-                  <span className="warn-title">⚡ Today's warnings ({risk.warnings.county})</span>
-                  <span className="warn-pills">
-                    {risk.warnings.flood && (
-                      <span className={"pill lvl-" + risk.warnings.flood}>Flood: {risk.warnings.flood}</span>
-                    )}
-                    {risk.warnings.landslide && (
-                      <span className={"pill lvl-" + risk.warnings.landslide}>
-                        Landslide: {risk.warnings.landslide}
-                      </span>
-                    )}
-                  </span>
-                </div>
-              )}
-
-              {(risk.height || (risk.context && (risk.context.weather || risk.context.climate || risk.context.quakes))) && (
-                <ul className="risk-context">
-                  {risk.height && <li>⛰️ {heightPhrase(risk.height, { long: true })}.</li>}
-                  {risk.context?.weather && (
-                    <li>
-                      🌦 <strong>Weather</strong>
-                      {risk.context.weather.observedAt ? ` at ${risk.context.weather.observedAt}` : " now"}
-                      {": "}
-                      {risk.context.weather.text}
-                    </li>
-                  )}
-                  {risk.context?.climate && (
-                    <li>💧 <strong>Climate:</strong> {risk.context.climate}</li>
-                  )}
-                  {risk.context?.quakes && (
-                    <li>🌍 <strong>Earthquakes:</strong> {risk.context.quakes}</li>
-                  )}
-                </ul>
-              )}
-              {pdfErr && <p className="pdf-err">{pdfErr}</p>}
-              <p className="risk-foot">Screening only — confirm with a geotechnical assessment (NVE data).</p>
-                </>
-              )}
-            </>
-          )}
-        </div>
+        <RiskCard
+          risk={risk}
+          minimized={riskMin}
+          onToggleMin={() => setRiskMin((m) => !m)}
+          onClose={closeRisk}
+          onPdf={exportPdf}
+          pdfBusy={pdfBusy}
+          pdfErr={pdfErr}
+        />
       )}
 
       {area && (
-        <div className={"risk-card area-card" + (areaMin ? " minimized" : "")}>
-          <div className="risk-controls">
-            {!area.loading && !area.error && !area.outside && (
-              <button className="risk-btn" onClick={exportAreaPdf} disabled={pdfBusy} title="Export as PDF">
-                {pdfBusy ? <><span className="spinner dark" />PDF</> : "⤓ PDF"}
-              </button>
-            )}
-            <button className="risk-btn" onClick={() => setAreaMin((m) => !m)} title={areaMin ? "Expand" : "Minimize"}>
-              {areaMin ? "▢" : "—"}
-            </button>
-            <button className="risk-btn" onClick={closeArea} title="Close">
-              ×
-            </button>
-          </div>
-          {area.loading ? (
-            <p className="risk-status">
-              <span className="spinner dark" /> Screening {area.radius} km area…
-            </p>
-          ) : area.error ? (
-            <p className="risk-status">Lookup failed — try again.</p>
-          ) : area.outside ? (
-            <p className="risk-status">📍 Outside Norway — area screening only covers Norway.</p>
-          ) : (
-            <>
-              <div className="risk-head ok">⭕ Area screening — {area.radius} km radius</div>
-              {!areaMin && (
-                <>
-              <ul className="risk-list">
-                {(area.hazards || []).map((h) => (
-                  <li key={h.id} className={h.present ? "hit" : h.present === null ? "unk" : "clear"}>
-                    <span className="ic">{h.present ? "⚠️" : h.present === null ? "—" : "✓"}</span>
-                    <span>
-                      <strong>{h.label}.</strong>{" "}
-                      {h.present === null
-                        ? "Lookup failed."
-                        : h.present
-                        ? `${h.count} mapped zone${h.count === 1 ? "" : "s"} intersect this area.`
-                        : "No mapped zones in this area."}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-              <ul className="risk-context">
-                {area.quakes && <li>🌍 <strong>Earthquakes:</strong> {area.quakes.text}</li>}
-                {area.radon && <li>☢️ <strong>Radon:</strong> {area.radon.text}</li>}
-              </ul>
-              {pdfErr && <p className="pdf-err">{pdfErr}</p>}
-              <p className="risk-foot">Counts = mapped hazard zones intersecting the circle (NVE). Screening only.</p>
-                </>
-              )}
-            </>
-          )}
-        </div>
+        <AreaCard
+          area={area}
+          centre={areaCenterRef.current}
+          minimized={areaMin}
+          onToggleMin={() => setAreaMin((m) => !m)}
+          onClose={closeArea}
+          onPdf={exportAreaPdf}
+          pdfBusy={pdfBusy}
+          pdfErr={pdfErr}
+        />
       )}
 
       {report && (
