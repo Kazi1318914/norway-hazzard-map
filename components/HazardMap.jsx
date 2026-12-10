@@ -1,13 +1,20 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { HAZARD_LAYERS, BASEMAPS, INITIAL_VIEW, SEA_DEFAULT, SEA_GROUPS, seaScenario, seaTiles } from "../lib/layers";
+import { heightPhrase } from "../lib/elevation";
+import { PortalControl, ZoomMeter, CursorReadout } from "./MapReadouts";
+import Icon from "./Icon";
 
 const WEATHER_BEFORE = HAZARD_LAYERS[0]?.id; // overlays sit under hazard polygons
 const QUAKE_STEPS = 200;
 const SPEED = { quakes: 45, snow: 700, radar: 450 }; // ms per timeline tick
+const PANEL_KEY = "nhm-panel-open"; // localStorage: "1" open, "0" closed
+const NARROW_QUERY = "(max-width: 640px)"; // keep in step with globals.css
+const isNarrow = () => typeof window !== "undefined" && window.matchMedia(NARROW_QUERY).matches;
 
 function gibsSnowUrl(date) {
   const d = date || new Date(Date.now() - 3 * 86400000).toISOString().slice(0, 10);
@@ -41,6 +48,8 @@ function buildStyle(basemapKey, visible) {
       id: h.id,
       type: "raster",
       source: h.id,
+      // Below this the service only returns blank tiles (see lib/layers.js).
+      ...(h.minZoom ? { minzoom: h.minZoom } : {}),
       paint: { "raster-opacity": 0.75 },
       layout: { visibility: visible[h.id] ? "visible" : "none" },
     });
@@ -416,7 +425,7 @@ td .note{display:block;margin-top:2px;font-size:.78em;color:#6b7280;line-height:
  * list form reads like generated filler. Each report names only what it shows,
  * so the area report, which has no warnings or weather, does not credit them.
  */
-function sourcesHtml({ warnings, weather }) {
+function sourcesHtml({ warnings, weather, height }) {
   return (
     `<p class="src">` +
     `Flood, landslide, snow avalanche and rock avalanche zones come from NVE (<a href="https://www.nve.no">nve.no</a>)` +
@@ -425,7 +434,7 @@ function sourcesHtml({ warnings, weather }) {
     `Radon classes come from NGU (<a href="https://www.ngu.no">ngu.no</a>), storm surge and sea level rise from ` +
     `Kartverket, and earthquake records from the USGS (<a href="https://earthquake.usgs.gov">earthquake.usgs.gov</a>). ` +
     (weather ? `Temperature, wind and rainfall come from Open-Meteo (<a href="https://open-meteo.com">open-meteo.com</a>). ` : "") +
-    `The base map, addresses and place names come from Kartverket (<a href="https://www.kartverket.no">kartverket.no</a>).` +
+    `The base map, addresses${height ? ", place names and ground height" : " and place names"} come from Kartverket (<a href="https://www.kartverket.no">kartverket.no</a>).` +
     `</p>`
   );
 }
@@ -477,6 +486,50 @@ function buildReportHtml({ title, subtitle, locLine, summaryHtml, mapsHtml, tail
 
 const EMPTY_TL = { step: 0, max: 0, playing: false };
 
+/**
+ * A sidebar group that folds open and shut. The body stays mounted while
+ * hidden, so a playing timeline or a typed year survives folding it away.
+ */
+function Section({ id, title, count, open, onToggle, children }) {
+  return (
+    <section className={"sec" + (open ? " open" : "")}>
+      <h2 className="sec-h">
+        <button type="button" className="sec-head" aria-expanded={open} aria-controls={id} onClick={onToggle}>
+          <span className="sec-title">{title}</span>
+          {count > 0 && <span className="sec-count">{count} on</span>}
+          <Icon name="chevron" className="sec-chev" />
+        </button>
+      </h2>
+      <div className="sec-body" id={id} hidden={!open}>
+        {children}
+      </div>
+    </section>
+  );
+}
+
+/**
+ * One map layer with a switch. `desc` and `children` only show while the layer
+ * is on, which keeps the list short. `always` shows either way.
+ */
+function LayerRow({ on, onToggle, dot, color, name, title, desc, children, always }) {
+  return (
+    <li className={"lyr" + (on ? " on" : "")}>
+      <label className="lyr-row" title={title}>
+        <span className={"dot" + (dot ? ` ${dot}` : "")} style={color ? { background: color } : undefined} />
+        <span className="lyr-name">{name}</span>
+        <input type="checkbox" role="switch" className="switch" checked={on} onChange={onToggle} />
+      </label>
+      {on && (desc || children) && (
+        <div className="lyr-more">
+          {desc && <p className="lyr-desc">{desc}</p>}
+          {children}
+        </div>
+      )}
+      {always}
+    </li>
+  );
+}
+
 export default function HazardMap() {
   const mapContainer = useRef(null);
   const mapRef = useRef(null);
@@ -490,6 +543,9 @@ export default function HazardMap() {
   const quakeStartRef = useRef(Date.now() - 365 * 86400000); // mirrors quakeStartMs for scoreLocation
   const snowDatesRef = useRef(null);
   const searchTimer = useRef(null);
+  // Bumped on every edit, clear and pick, so a slow answer to an older query
+  // cannot refill the list afterwards.
+  const searchSeq = useRef(0);
 
   const [basemap, setBasemap] = useState("kartverket");
   const [visible, setVisible] = useState(() =>
@@ -514,6 +570,37 @@ export default function HazardMap() {
   const pageTitleRef = useRef(null); // the app's own title while a report is open
   const [pdfErr, setPdfErr] = useState("");
   const [zoom, setZoom] = useState(INITIAL_VIEW.zoom);
+  // Map controls React renders into (zoom meter, cursor readout), set once the
+  // map exists.
+  const [ctl, setCtl] = useState(null);
+
+  // ---- sidebar ----
+  // Open unless the user closed it last time. On a phone it starts closed,
+  // since open it would cover most of the map.
+  const [panelOpen, setPanelOpen] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem(PANEL_KEY);
+      if (saved === "0" || saved === "1") return saved === "1";
+    } catch {}
+    return !isNarrow();
+  });
+  const [openSec, setOpenSec] = useState({ hazards: true, weather: false, quakes: false });
+  const searchInputRef = useRef(null);
+  const focusSearchRef = useRef(false);
+  function setPanel(open, { focusSearch = false } = {}) {
+    focusSearchRef.current = open && focusSearch;
+    setPanelOpen(open);
+    try {
+      window.localStorage.setItem(PANEL_KEY, open ? "1" : "0");
+    } catch {}
+  }
+  useEffect(() => {
+    if (panelOpen && focusSearchRef.current) {
+      focusSearchRef.current = false;
+      searchInputRef.current?.focus();
+    }
+  }, [panelOpen]);
+  const toggleSec = (id) => setOpenSec((s) => ({ ...s, [id]: !s[id] }));
 
   // ---- mode + area tool ----
   const [mode, setMode] = useState("point"); // 'point' | 'area'
@@ -706,6 +793,9 @@ export default function HazardMap() {
     if (fly) map.flyTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), 13), duration: 1200 });
     if (!markerRef.current) markerRef.current = new maplibregl.Marker({ color: "#dc2626" });
     markerRef.current.setLngLat([lng, lat]).addTo(map);
+    // On a phone the open panel and the result card would cover the whole map.
+    // Not saved, so the panel's remembered state stays the user's own choice.
+    if (isNarrow()) setPanelOpen(false);
     setRiskMin(false);
     setRisk({ loading: true, lng, lat });
     try {
@@ -777,7 +867,14 @@ export default function HazardMap() {
     });
     map.addControl(new maplibregl.NavigationControl(), "top-right");
     map.addControl(new maplibregl.GeolocateControl({ trackUserLocation: false }), "top-right");
-    map.addControl(new maplibregl.ScaleControl({ unit: "metric" }), "bottom-left");
+    const zoomCtl = new PortalControl("zoom-ctl");
+    map.addControl(zoomCtl, "top-right");
+    // Bottom right, not bottom left: the sidebar covered the scale bar there.
+    // MapLibre stacks bottom controls upwards, so this reads, from the bottom:
+    // attribution, scale bar, cursor readout.
+    map.addControl(new maplibregl.ScaleControl({ unit: "metric", maxWidth: 110 }), "bottom-right");
+    const cursorCtl = new PortalControl("cursor-ctl");
+    map.addControl(cursorCtl, "bottom-right");
     map.on("error", (e) => console.warn("[map error]", e?.error?.message || e?.error || e));
     map.on("load", () => map.resize());
     map.on("zoomend", () => setZoom(map.getZoom()));
@@ -785,6 +882,7 @@ export default function HazardMap() {
       if (modeRef.current === "area") {
         const c = [e.lngLat.lng, e.lngLat.lat];
         areaCenterRef.current = c;
+        if (isNarrow()) setPanelOpen(false);
         setAreaMin(false);
         drawCircle(c, areaRadiusRef.current);
         fitCircle(c, areaRadiusRef.current);
@@ -809,7 +907,9 @@ export default function HazardMap() {
     });
 
     mapRef.current = map;
+    setCtl({ map, zoom: zoomCtl.el, cursor: cursorCtl.el });
     return () => {
+      setCtl(null);
       map.remove();
       mapRef.current = null;
     };
@@ -889,6 +989,7 @@ export default function HazardMap() {
     const v = e.target.value;
     setQuery(v);
     clearTimeout(searchTimer.current);
+    const seq = ++searchSeq.current;
     if (v.trim().length < 3) {
       setResults([]);
       setSearching(false);
@@ -898,15 +999,26 @@ export default function HazardMap() {
     searchTimer.current = setTimeout(async () => {
       try {
         const d = await (await fetch(`/api/geocode?q=${encodeURIComponent(v)}`)).json();
-        setResults(d.results || []);
+        if (seq === searchSeq.current) setResults(d.results || []);
       } catch {
-        setResults([]);
+        if (seq === searchSeq.current) setResults([]);
       } finally {
-        setSearching(false);
+        if (seq === searchSeq.current) setSearching(false);
       }
     }, 300);
   }
+  function clearSearch() {
+    clearTimeout(searchTimer.current);
+    searchSeq.current++;
+    setQuery("");
+    setResults([]);
+    setSearching(false);
+    searchInputRef.current?.focus();
+  }
   function selectResult(r) {
+    clearTimeout(searchTimer.current);
+    searchSeq.current++;
+    setSearching(false);
     setQuery(`${r.text}, ${r.place}`);
     setResults([]);
     scoreLocation(r.lon, r.lat, true);
@@ -1050,6 +1162,9 @@ export default function HazardMap() {
         c.quakes ? `<li>Earthquakes nearby: ${esc(c.quakes)}</li>` : "",
       ].join("");
       const unk = risk.unknownCount || 0;
+      // Left out when the lookup failed or found nothing: a report line saying
+      // "height lookup failed" adds nothing to a hazard screening.
+      const hasHeight = !!risk.height && risk.height.kind !== "failed" && risk.height.kind !== "none";
       const verdict =
         risk.overall === "at-risk"
           ? `<div class="verdict bad">&#9888; This site falls inside ${risk.hitCount} mapped hazard zone${risk.hitCount > 1 ? "s" : ""}</div>` +
@@ -1063,12 +1178,15 @@ export default function HazardMap() {
         buildReportHtml({
           title: "Norway Hazard Map: Site Report",
           subtitle: "Natural hazard screening for one property",
-          locLine: `Site: <b>${loc}</b> (${risk.lat.toFixed(5)}, ${risk.lng.toFixed(5)}). Prepared ${esc(reportStamp())}.`,
+          locLine:
+            `Site: <b>${loc}</b> (${risk.lat.toFixed(5)}, ${risk.lng.toFixed(5)}). ` +
+            (hasHeight ? `${esc(heightPhrase(risk.height, { long: true }))}. ` : "") +
+            `Prepared ${esc(reportStamp())}.`,
           summaryHtml: `${verdict}<h2>Hazard zones</h2><table>${hazRows}</table>${warnHtml}`,
           mapsHtml: mapsSectionHtml(mapHtml, overviewNote, detailFigs),
           tailHtml: ctx ? `<h2>Conditions and history</h2><ul>${ctx}</ul>` : "",
           tailOnNewPage: detailFigs.length > 0,
-          sources: { warnings: !!warnHtml, weather: !!(c.weather || c.climate) },
+          sources: { warnings: !!warnHtml, weather: !!(c.weather || c.climate), height: hasHeight },
         }),
         pdfFileTitle("Site report", fileWhere)
       );
@@ -1202,51 +1320,93 @@ export default function HazardMap() {
     <div className="app">
       <div ref={mapContainer} className="map" />
 
-      <aside className="panel">
-        <header>
-          <h1>Norway Hazard Map</h1>
-          <p className="tag">Natural-disaster exposure for real estate</p>
+      <aside className={"panel" + (panelOpen ? "" : " collapsed")} aria-label="Map controls">
+        <header className="panel-head">
+          <span className="logo" aria-hidden="true">
+            <Icon name="mountain" size={18} />
+          </span>
+          <div className="brand">
+            <h1>Norway Hazard Map</h1>
+            {panelOpen && <p className="tag">Natural hazard screening for property in Norway</p>}
+          </div>
+          {!panelOpen && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setPanel(true, { focusSearch: true })}
+              title="Search an address"
+              aria-label="Search an address"
+            >
+              <Icon name="search" />
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => setPanel(!panelOpen)}
+            aria-expanded={panelOpen}
+            aria-controls="panel-body"
+            title={panelOpen ? "Hide panel" : "Show panel"}
+            aria-label={panelOpen ? "Hide panel" : "Show panel"}
+          >
+            <Icon name={panelOpen ? "collapse" : "expand"} />
+          </button>
         </header>
 
-        <section className="search">
-          <h2>Find an address</h2>
-          <div className="search-box">
-            <input
-              type="text"
-              value={query}
-              onChange={onQueryChange}
-              placeholder="e.g. Storgata 10, Lillestrøm"
-              autoComplete="off"
-            />
-            {searching && <span className="spinner" />}
-          </div>
-          {results.length > 0 && (
-            <ul className="results">
-              {results.map((r, i) => (
-                <li key={i}>
-                  <button onClick={() => selectResult(r)}>
-                    <strong>{r.text}</strong>
-                    <em>{r.place}</em>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-          {mode === "point" && <p className="hint">📍 …or click anywhere on the map to score that spot.</p>}
-        </section>
+        {panelOpen && (
+          <div className="panel-body" id="panel-body">
+            <div className="search-box">
+              <Icon name="search" className="search-ic" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={query}
+                onChange={onQueryChange}
+                onKeyDown={(e) => e.key === "Escape" && clearSearch()}
+                placeholder="Search an address or place"
+                aria-label="Search an address or place"
+                autoComplete="off"
+              />
+              {searching ? (
+                <span className="spinner" />
+              ) : query ? (
+                <button type="button" className="search-clear" onClick={clearSearch} title="Clear" aria-label="Clear search">
+                  <Icon name="close" size={14} />
+                </button>
+              ) : null}
+            </div>
+            {results.length > 0 && (
+              <ul className="results">
+                {results.map((r, i) => (
+                  <li key={i}>
+                    <button type="button" onClick={() => selectResult(r)}>
+                      <strong>{r.text}</strong>
+                      <em>{r.place}</em>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
 
-        <section>
-          <h2>Mode</h2>
-          <div className="mode-toggle">
-            <button className={mode === "point" ? "on" : ""} onClick={() => selectMode("point")}>
-              📍 Point
-            </button>
-            <button className={mode === "area" ? "on" : ""} onClick={() => selectMode("area")}>
-              ⭕ Area
-            </button>
-          </div>
-          {mode === "area" && (
-            <>
+            <div className="seg" role="group" aria-label="Mode">
+              <button
+                type="button"
+                className={mode === "point" ? "on" : ""}
+                aria-pressed={mode === "point"}
+                onClick={() => selectMode("point")}
+              >
+                <Icon name="pin" size={15} /> Point
+              </button>
+              <button
+                type="button"
+                className={mode === "area" ? "on" : ""}
+                aria-pressed={mode === "area"}
+                onClick={() => selectMode("area")}
+              >
+                <Icon name="area" size={15} /> Area
+              </button>
+            </div>
+            {mode === "area" && (
               <div className="radius-row">
                 <span>Radius</span>
                 <input
@@ -1256,156 +1416,196 @@ export default function HazardMap() {
                   step={5}
                   value={areaRadius}
                   onChange={(e) => onRadiusChange(+e.target.value)}
+                  aria-label="Area radius in kilometres"
                 />
                 <span className="radius-val">{areaRadius} km</span>
               </div>
-              <p className="hint">⭕ Click the map to set the area centre (max 50 km).</p>
-            </>
-          )}
-        </section>
+            )}
+            <p className="hint">
+              {mode === "point"
+                ? "Search above, or click the map, to check one spot."
+                : "Click the map to set the centre of the circle."}
+            </p>
 
-        <section>
-          <h2>
-            Hazard layers <span className="zoom-now">zoom {Math.round(zoom)}</span>
-          </h2>
-          <ul className="layers">
-            {HAZARD_LAYERS.map((h) => {
-              const needsZoom = h.minZoom && visible[h.id] && zoom < h.minZoom;
-              return (
-                <li key={h.id}>
-                  <label>
-                    <input type="checkbox" checked={!!visible[h.id]} onChange={() => toggleHazard(h.id)} />
-                    <span className="swatch" style={{ background: h.color }} />
-                    <span className="label">
-                      <strong>{h.label}</strong>
-                      <em>
-                        {h.sublabel}
-                        {h.minZoom ? ` · visible at zoom ${h.minZoom}+` : " · visible at all zooms"}
-                      </em>
-                      {needsZoom && <em className="zoom-nudge">🔍 Zoom in to see (needs zoom {h.minZoom}+)</em>}
-                    </span>
-                  </label>
-                  {/* Outside the <label>: a select nested in one competes with
-                      the checkbox for the click. */}
-                  {h.scenarios && (
-                    <>
-                      <select
-                        className="scenario"
-                        value={seaId}
-                        onChange={(e) => onSeaChange(e.target.value)}
-                        aria-label="Storm surge scenario"
-                      >
-                        {/* Grouped, because the list mixes two independent axes:
-                            how rare the storm is, and how much sea level rise
-                            is added on top. */}
-                        {SEA_GROUPS.map((g) => (
-                          <optgroup key={g} label={g}>
-                            {h.scenarios
-                              .filter((sc) => sc.group === g)
-                              .map((sc) => (
-                                <option key={sc.id} value={sc.id}>
-                                  {sc.label}
-                                </option>
+            <Section
+              id="sec-hazards"
+              title="Hazard layers"
+              count={HAZARD_LAYERS.filter((h) => visible[h.id]).length}
+              open={openSec.hazards}
+              onToggle={() => toggleSec("hazards")}
+            >
+              <ul className="lyrs">
+                {HAZARD_LAYERS.map((h) => {
+                  const on = !!visible[h.id];
+                  const below = !!h.minZoom && zoom < h.minZoom;
+                  return (
+                    <LayerRow
+                      key={h.id}
+                      on={on}
+                      onToggle={() => toggleHazard(h.id)}
+                      color={h.color}
+                      name={h.label}
+                      title={h.sublabel}
+                      desc={`${h.sublabel}.`}
+                      always={
+                        // The scenario also sets how the verdict scores surge,
+                        // so it stays reachable with the layer switched off.
+                        // Outside the <label>, where a select would compete
+                        // with the switch for the click.
+                        h.scenarios ? (
+                          <div className="lyr-extra">
+                            <select
+                              className="scenario"
+                              value={seaId}
+                              onChange={(e) => onSeaChange(e.target.value)}
+                              aria-label="Storm surge scenario"
+                            >
+                              {/* Grouped, because the list mixes two independent
+                                  axes: how rare the storm is, and how much sea
+                                  level rise is added on top. */}
+                              {SEA_GROUPS.map((g) => (
+                                <optgroup key={g} label={g}>
+                                  {h.scenarios
+                                    .filter((sc) => sc.group === g)
+                                    .map((sc) => (
+                                      <option key={sc.id} value={sc.id}>
+                                        {sc.label}
+                                      </option>
+                                    ))}
+                                </optgroup>
                               ))}
-                          </optgroup>
-                        ))}
-                      </select>
-                      {/* Always visible rather than a tooltip: the labels are
-                          jargon, and a hover hint is invisible on touch. */}
-                      <p className="scenario-what">{seaScenario(seaId).what}</p>
+                            </select>
+                            {/* On screen rather than a tooltip: the labels are
+                                jargon, and a hover hint is invisible on touch. */}
+                            <p className="scenario-what">{seaScenario(seaId).what}</p>
+                          </div>
+                        ) : null
+                      }
+                    >
+                      {h.minZoom ? (
+                        <p className={"lyr-zoom" + (below ? " below" : "")}>
+                          Shows from zoom {h.minZoom}
+                          {below ? `, and the map is at ${Math.floor(zoom + 1e-6)}. Zoom in to see it.` : "."}
+                        </p>
+                      ) : null}
+                    </LayerRow>
+                  );
+                })}
+              </ul>
+            </Section>
+
+            <Section
+              id="sec-weather"
+              title="Weather and snow"
+              count={(weatherOn ? 1 : 0) + (snowOn ? 1 : 0)}
+              open={openSec.weather}
+              onToggle={() => toggleSec("weather")}
+            >
+              <ul className="lyrs">
+                <LayerRow
+                  on={weatherOn}
+                  onToggle={toggleWeather}
+                  dot="live"
+                  name={
+                    <>
+                      Precipitation radar <span className="badge">LIVE</span>
                     </>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </section>
+                  }
+                  desc="Rain and snow radar from RainViewer, looping over the last two hours."
+                >
+                  {miniTimeline("radar")}
+                </LayerRow>
+                <LayerRow
+                  on={snowOn}
+                  onToggle={toggleSnow}
+                  color="#7dd3fc"
+                  name="Snow cover"
+                  desc="Satellite snow cover from NASA's MODIS, one image a month for the past year."
+                >
+                  {miniTimeline("snow")}
+                </LayerRow>
+              </ul>
+            </Section>
 
-        <section>
-          <h2>Weather &amp; climate</h2>
-          <ul className="layers">
-            <li>
-              <label>
-                <input type="checkbox" checked={weatherOn} onChange={toggleWeather} />
-                <span className="swatch live" />
-                <span className="label">
-                  <strong>
-                    Precipitation radar <span className="badge">LIVE</span>
-                  </strong>
-                  <em>Real-time rain/snow radar — RainViewer. Timeline = last ~2 h loop.</em>
-                </span>
-              </label>
-              {weatherOn && miniTimeline("radar")}
-            </li>
-            <li>
-              <label>
-                <input type="checkbox" checked={snowOn} onChange={toggleSnow} />
-                <span className="swatch" style={{ background: "#7dd3fc" }} />
-                <span className="label">
-                  <strong>Snow cover</strong>
-                  <em>Satellite snow (MODIS / NASA). Timeline = 12 months.</em>
-                </span>
-              </label>
-              {snowOn && miniTimeline("snow")}
-            </li>
-          </ul>
-        </section>
-
-        <section>
-          <h2>Earthquakes</h2>
-          <ul className="layers">
-            <li>
-              <label>
-                <input type="checkbox" checked={quakesOn} onChange={toggleQuakes} />
-                <span className="swatch quake" />
-                <span className="label">
-                  <strong>Recorded earthquakes</strong>
-                  <em>M2+ (USGS). Default: last 12 months. Hover a circle for details.</em>
-                </span>
-              </label>
-              {quakesOn && (
-                <div className="eq-controls">
+            <Section
+              id="sec-quakes"
+              title="Earthquakes"
+              count={quakesOn ? 1 : 0}
+              open={openSec.quakes}
+              onToggle={() => toggleSec("quakes")}
+            >
+              <ul className="lyrs">
+                <LayerRow
+                  on={quakesOn}
+                  onToggle={toggleQuakes}
+                  dot="quake"
+                  name="Recorded earthquakes"
+                  desc="Magnitude 2 and up, from the USGS. Shows the last 12 months unless you pick a year. Hover a circle for details."
+                >
                   <div className="eq-year">
                     <span>From year</span>
                     <input
                       type="number"
                       min={1990}
                       max={new Date().getFullYear()}
-                      placeholder="e.g. 2010"
+                      placeholder="2010"
                       value={quakeYear}
                       onChange={(e) => setQuakeYear(e.target.value)}
                       onKeyDown={(e) => e.key === "Enter" && applyQuakeYear()}
+                      aria-label="Show earthquakes from this year"
                     />
-                    <button onClick={applyQuakeYear}>Show</button>
-                    <button className="link" onClick={resetQuakeWindow}>
-                      12 mo
+                    <button type="button" onClick={applyQuakeYear}>
+                      Show
+                    </button>
+                    <button type="button" className="link" onClick={resetQuakeWindow}>
+                      Last 12 months
                     </button>
                   </div>
                   {miniTimeline("quakes")}
-                </div>
-              )}
-            </li>
-          </ul>
-        </section>
+                </LayerRow>
+              </ul>
+            </Section>
 
-        <section>
-          <h2>Basemap</h2>
-          <select value={basemap} onChange={(e) => setBasemap(e.target.value)}>
-            {Object.entries(BASEMAPS).map(([key, b]) => (
-              <option key={key} value={key}>
-                {b.label}
-              </option>
-            ))}
-          </select>
-        </section>
+            <div className="basemap-row">
+              <span className="basemap-label" id="basemap-label">
+                Basemap
+              </span>
+              <div className="seg seg-sm" role="group" aria-labelledby="basemap-label">
+                {Object.entries(BASEMAPS).map(([key, b]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className={basemap === key ? "on" : ""}
+                    aria-pressed={basemap === key}
+                    onClick={() => setBasemap(key)}
+                    title={b.hint}
+                  >
+                    {b.short}
+                  </button>
+                ))}
+              </div>
+            </div>
 
-        <footer>
-          <p>
-            Hazards: <a href="https://www.nve.no" target="_blank" rel="noreferrer">NVE</a>. Quakes: USGS.
-            Snow: NASA GIBS. Addresses &amp; map: Kartverket / OpenStreetMap. For screening only — not a
-            substitute for a geotechnical assessment.
-          </p>
-        </footer>
+            <footer className="panel-foot">
+              <p>
+                Data from{" "}
+                <a href="https://www.nve.no" target="_blank" rel="noreferrer">
+                  NVE
+                </a>
+                ,{" "}
+                <a href="https://www.ngu.no" target="_blank" rel="noreferrer">
+                  NGU
+                </a>
+                ,{" "}
+                <a href="https://www.kartverket.no" target="_blank" rel="noreferrer">
+                  Kartverket
+                </a>
+                , USGS, NASA GIBS, Open-Meteo and RainViewer. For screening only. It does not replace a
+                geotechnical assessment.
+              </p>
+            </footer>
+          </div>
+        )}
       </aside>
 
       {risk && (
@@ -1478,9 +1678,10 @@ export default function HazardMap() {
                 </div>
               )}
 
-              {risk.context && (risk.context.weather || risk.context.climate || risk.context.quakes) && (
+              {(risk.height || (risk.context && (risk.context.weather || risk.context.climate || risk.context.quakes))) && (
                 <ul className="risk-context">
-                  {risk.context.weather && (
+                  {risk.height && <li>⛰️ {heightPhrase(risk.height, { long: true })}.</li>}
+                  {risk.context?.weather && (
                     <li>
                       🌦 <strong>Weather</strong>
                       {risk.context.weather.observedAt ? ` at ${risk.context.weather.observedAt}` : " now"}
@@ -1488,10 +1689,10 @@ export default function HazardMap() {
                       {risk.context.weather.text}
                     </li>
                   )}
-                  {risk.context.climate && (
+                  {risk.context?.climate && (
                     <li>💧 <strong>Climate:</strong> {risk.context.climate}</li>
                   )}
-                  {risk.context.quakes && (
+                  {risk.context?.quakes && (
                     <li>🌍 <strong>Earthquakes:</strong> {risk.context.quakes}</li>
                   )}
                 </ul>
@@ -1577,6 +1778,13 @@ export default function HazardMap() {
           <iframe ref={reportFrameRef} className="report-frame" srcDoc={report.html} title={report.title} />
         </div>
       )}
+
+      {ctl &&
+        createPortal(
+          <ZoomMeter map={ctl.map} gated={HAZARD_LAYERS.filter((h) => h.minZoom && visible[h.id])} />,
+          ctl.zoom
+        )}
+      {ctl && createPortal(<CursorReadout map={ctl.map} />, ctl.cursor)}
     </div>
   );
 }

@@ -25,8 +25,8 @@ Then open http://localhost:3000.
 ## What it does
 
 Search an address or click the map, and you get a verdict for six hazard types
-at that exact point, plus today's official warning level for the county and the
-current weather, yearly rainfall and nearby earthquake history.
+at that exact point, plus the ground height, today's official warning level for
+the county, the current weather, yearly rainfall and nearby earthquake history.
 
 When a hazard misses, the report says by how much. "No flood zone here" and "no
 flood zone here, the nearest is 350 m away" are very different facts about a
@@ -52,6 +52,12 @@ radar, satellite snow cover and recorded earthquakes. The radar, snow and
 earthquake layers each have their own timeline, so you can scrub the radar
 through the last two hours while earthquakes sit parked in 1994.
 
+The hazard layers only draw once you are zoomed in far enough, so a meter under
+the zoom buttons shows the current zoom and turns amber while a layer you
+switched on is still too far out. Hover the map and the corner shows the
+coordinates and the height under the cursor. The sidebar folds away into a
+small bar when you want the whole map, and starts folded on a phone.
+
 Clicks outside Norway say so, rather than reporting "no hazards found" and
 implying the site is safe.
 
@@ -62,6 +68,7 @@ implying the site is safe.
 | Flood zones, landslide and quick clay, snow avalanche, rock avalanche | NVE (`kart.nve.no`, `gis3.nve.no`) |
 | Radon susceptibility | NGU (`geo.ngu.no`) |
 | Storm surge and sea level rise | Kartverket (`wms.geonorge.no`, `wfs.geonorge.no`) |
+| Ground height | Kartverket (`ws.geonorge.no/hoydedata`) |
 | Daily flood and landslide warnings | NVE Varsom (`api01.nve.no`) |
 | Earthquakes | USGS |
 | Weather and rainfall | Open-Meteo |
@@ -77,13 +84,17 @@ app/
   page.js, layout.js, globals.css   page shell and all styling
   api/risk/          point verdict: 6 hazards + warnings + weather/quakes
   api/area/          circle screening: zone counts, quakes, radon sampling
+  api/elevation/     height at one point, for the cursor readout
   api/mapimage/      flattens base map + overlays into one PNG for the PDF
   api/placename/     reverse geocode a point to a place name
   api/geocode/       address search
   api/weather/       radar frame list
   api/earthquakes/   quake history
 components/HazardMap.jsx   the map, the UI, and the PDF builder
+components/MapReadouts.jsx zoom meter and cursor readout
+components/Icon.jsx        the sidebar's line icons
 lib/layers.js              every layer definition lives here
+lib/elevation.js           height lookup and how to word it
 lib/norway-border.js       offline point-in-polygon border check
 ```
 
@@ -116,12 +127,17 @@ a blank PNG unless you pass `layers=show:<ids>`. `Skredfaresoner3` renders
 without it, but then it also draws its study-area outlines, which look like
 hazards on a map, so it gets an explicit list too.
 
-**NVE layers are scale gated.** Flood and landslide stop drawing above 1:160 000
-and snow avalanche above 1:80 000, so a wide extent returns an empty image even where
-the data exists. Two consequences: the map hides those layers until you zoom in,
-and the PDF close-ups shrink their own extent until they clear the threshold.
-For counting zones across an area, query the features instead of measuring
-pixels, since a query ignores scale entirely.
+**NVE layers are scale gated.** Flood and landslide stop drawing above 1:160 000,
+rock avalanche above 1:320 000, and snow avalanche and storm surge above
+1:80 000, so a wide extent returns an empty image even where the data exists.
+The servers work that scale out in Web Mercator metres with no correction for
+latitude, so a 512 px tile at zoom z is always 1:295 828 764 / 2^z. Flood
+therefore first draws at zoom 11, not the zoom 9 you get by allowing for
+Norway's latitude, and the map said "zoom 9" until someone fetched the tiles
+and counted pixels. Each layer now carries its measured zoom, and the map does
+not request it below that. The PDF close-ups shrink their own extent until they
+clear the threshold. For counting zones across an area, query the features
+instead of measuring pixels, since a query ignores scale entirely.
 
 **A mapped area is not a hazard.** Several services include coverage polygons
 (`Dekningskart`, `Kartleggingsomrade`, `Analyseomrade`, `PotensieltSkredfareOmr`)
@@ -130,6 +146,13 @@ the country including open sea. Counting those makes every click report an
 avalanche risk. `Skredfaresoner3` also has `Pavirkningsomrade`, a study's
 influence area, which spans square kilometres around zones of a few thousand
 square metres. So the landslide check only counts `Skredfaresone_*` layers.
+
+**The height service answers at sea with the depth.** Kartverket's `hoydedata`
+returns a `z` for most of the country, but what it means depends on
+`datakilde`. `dtm1` is ground height, `innsjohoyde` is a lake's water level (123
+for Mjøsa), and `dybdekurver` is the sea floor, so the Oslofjord comes back as
+-92.9. Printed raw, that reads "92.9 m below sea level" for open water. Outside
+Norway, and on Svalbard, `z` is null, and the answer is still a 200.
 
 **Radon needs the class, not the presence.** Every square metre of Norway sits
 in some radon polygon. Only `aktsomhetgrad` 2 and 3 (Høy, Særlig høy) are worth
