@@ -13,6 +13,7 @@
 
 import { inNorway } from "../../../lib/norway-border";
 import { NVE_SERVICES, SEA_DEFAULT, seaScenario } from "../../../lib/layers";
+import { pointHeight } from "../../../lib/elevation";
 
 // Layers that mean "this area was assessed / potentially mappable", not "a
 // hazard exists here". `PotensieltSkredfareOmr` is a near-national polygon that
@@ -581,7 +582,7 @@ export async function GET(request) {
   );
 
   // Hazard checks (incl. radon) and contextual info all run in parallel.
-  const [nveHazards, radon, sea, weather, climate, quakes, warnings] = await Promise.all([
+  const [nveHazards, radon, sea, weather, climate, quakes, warnings, height] = await Promise.all([
     hazardsP,
     fetchRadon(lng, lat),
     fetchSeaLevel(lng, lat, seaId),
@@ -589,6 +590,8 @@ export async function GET(request) {
     fetchClimate(lng, lat),
     fetchQuakes(lng, lat, fromMs),
     fetchWarnings(lng, lat),
+    // Context, not a hazard check, so a failure here never touches the verdict.
+    pointHeight(lng, lat).catch(() => ({ kind: "failed", m: null })),
   ]);
 
   const hazards = [...nveHazards, radon, sea];
@@ -604,6 +607,7 @@ export async function GET(request) {
     hitCount,
     unknownCount,
     warnings,
+    height,
     context: { weather, climate, quakes },
   });
 }
