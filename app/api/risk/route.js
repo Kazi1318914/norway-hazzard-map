@@ -14,6 +14,7 @@
 import { inNorway } from "../../../lib/norway-border";
 import { NVE_SERVICES, SEA_DEFAULT, seaScenario } from "../../../lib/layers";
 import { pointHeight } from "../../../lib/elevation";
+import { CONTROLS, controlForService } from "../../../lib/controls";
 
 // Layers that mean "this area was assessed / potentially mappable", not "a
 // hazard exists here". `PotensieltSkredfareOmr` is a near-national polygon that
@@ -79,6 +80,30 @@ async function identify(service, lng, lat) {
   if (!Array.isArray(j.results)) throw new Error("identify answered without results");
   return j.results;
 }
+
+const layerNameOf = (r) => String(r.layerName || "").trim();
+/** Whether one identify result is a hazard zone for this check. */
+const isZoneHit = (c, r) => !COVERAGE_RE.test(layerNameOf(r)) && (!c.zoneRe || c.zoneRe.test(layerNameOf(r)));
+
+/**
+ * Whether a service that just found nothing still finds a zone at its control
+ * point (lib/controls.js). An overloaded server can answer with an empty but
+ * valid list, which would otherwise read as "clear". A failed or empty control
+ * means the empty answer cannot be believed.
+ */
+async function controlStillAnswers(service, c) {
+  const ctl = controlForService(service);
+  if (!ctl) return false; // no way to vouch for the answer, so do not
+  try {
+    const results = await identify(service, ctl.lng, ctl.lat);
+    return results.some((r) => isZoneHit(c, r));
+  } catch {
+    return false;
+  }
+}
+
+const UNTRUSTED_NVE =
+  "Not checked properly. NVE also returned nothing for a test point inside one of its own zones, so its answer here cannot be trusted.";
 
 function distinct(results, key) {
   const s = new Set();
@@ -261,22 +286,41 @@ async function gmlText(url) {
   return t;
 }
 
+/** Surge zone water levels (cm above NN2000) at a point, and the raw GML. */
+async function surgeAt(sc, lng, lat) {
+  const m = lngLatToMeters(lng, lat);
+  const d = 60; // surge zones follow an elevation contour, so keep the probe tight
+  const u =
+    `${KV_STORMFLO}?service=WMS&version=1.3.0&request=GetFeatureInfo` +
+    `&layers=${sc.id}&query_layers=${sc.id}&crs=EPSG:3857` +
+    `&bbox=${m.x - d},${m.y - d},${m.x + d},${m.y + d}` +
+    `&width=101&height=101&i=50&j=50&info_format=application/vnd.ogc.gml&feature_count=5`;
+  const t = await gmlText(u);
+  const levels = [...t.matchAll(/<vannstandovernn2000>(-?\d+)<\/vannstandovernn2000>/g)].map((x) => parseInt(x[1], 10));
+  return { t, levels };
+}
+
 async function fetchSeaLevel(lng, lat, scenarioId) {
   const sc = seaScenario(scenarioId);
   const base = { id: "sea-level", label: "Storm surge & sea level" };
   try {
-    const m = lngLatToMeters(lng, lat);
-    const d = 60; // surge zones follow an elevation contour, so keep the probe tight
-    const u =
-      `${KV_STORMFLO}?service=WMS&version=1.3.0&request=GetFeatureInfo` +
-      `&layers=${sc.id}&query_layers=${sc.id}&crs=EPSG:3857` +
-      `&bbox=${m.x - d},${m.y - d},${m.x + d},${m.y + d}` +
-      `&width=101&height=101&i=50&j=50&info_format=application/vnd.ogc.gml&feature_count=5`;
-    const t = await gmlText(u);
-    const levels = [...t.matchAll(/<vannstandovernn2000>(-?\d+)<\/vannstandovernn2000>/g)].map((x) =>
-      parseInt(x[1], 10)
-    );
+    const { t, levels } = await surgeAt(sc, lng, lat);
     if (!levels.length) {
+      // The zones include the sea, so the Oslofjord control is inside every
+      // scenario. If it comes back empty too, so could this answer.
+      const ctl = await surgeAt(sc, CONTROLS.sea.lng, CONTROLS.sea.lat).catch(() => null);
+      if (!ctl || !ctl.levels.length) {
+        return {
+          ...base,
+          inZone: null,
+          detail:
+            "Not checked properly. Kartverket also returned nothing for a test point in the sea, so its answer here cannot be trusted.",
+          severity: "unknown",
+          scenario: sc.id,
+          scenarioLabel: sc.label,
+          note: sc.what,
+        };
+      }
       return {
         ...base,
         inZone: false,
@@ -422,22 +466,38 @@ function lngLatToMeters(lng, lat) {
   const R = 6378137;
   return { x: (R * lng * Math.PI) / 180, y: R * Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360)) };
 }
+/** NGU's radon classes at a point, or a throw if NGU did not really answer. */
+async function radonAt(lng, lat) {
+  const m = lngLatToMeters(lng, lat);
+  const d = 250;
+  const bbox = `${m.x - d},${m.y - d},${m.x + d},${m.y + d}`;
+  const u =
+    `https://geo.ngu.no/mapserver/RadonWMS2?service=WMS&version=1.1.1&request=GetFeatureInfo` +
+    `&layers=Radon_aktsomhet&query_layers=Radon_aktsomhet&srs=EPSG:3857&bbox=${bbox}` +
+    `&width=101&height=101&x=50&y=50&info_format=application/vnd.ogc.gml`;
+  const t = await gmlText(u);
+  // Every area gets a class: aktsomhetgrad 0=Usikker, 1=Moderat til lav,
+  // 2=Høy, 3=Særlig høy. Only 2–3 (høy) are an actual radon concern — being
+  // inside a "moderat til lav" (1) or "usikker" (0) polygon is NOT a hazard.
+  return {
+    grads: [...t.matchAll(/<aktsomhetgrad>(\d+)<\/aktsomhetgrad>/g)].map((x) => parseInt(x[1], 10)),
+    besks: [...t.matchAll(/<aktsomhetgrad_besk>([^<]+)<\/aktsomhetgrad_besk>/g)].map((x) => x[1].trim()),
+  };
+}
+
 async function fetchRadon(lng, lat) {
+  const failed = (detail) => ({ id: "radon", label: "Radon", inZone: null, detail, severity: "unknown" });
   try {
-    const m = lngLatToMeters(lng, lat);
-    const d = 250;
-    const bbox = `${m.x - d},${m.y - d},${m.x + d},${m.y + d}`;
-    const u =
-      `https://geo.ngu.no/mapserver/RadonWMS2?service=WMS&version=1.1.1&request=GetFeatureInfo` +
-      `&layers=Radon_aktsomhet&query_layers=Radon_aktsomhet&srs=EPSG:3857&bbox=${bbox}` +
-      `&width=101&height=101&x=50&y=50&info_format=application/vnd.ogc.gml`;
-    const t = await gmlText(u);
-    // Every area gets a class: aktsomhetgrad 0=Usikker, 1=Moderat til lav,
-    // 2=Høy, 3=Særlig høy. Only 2–3 (høy) are an actual radon concern — being
-    // inside a "moderat til lav" (1) or "usikker" (0) polygon is NOT a hazard.
-    const grads = [...t.matchAll(/<aktsomhetgrad>(\d+)<\/aktsomhetgrad>/g)].map((x) => parseInt(x[1], 10));
-    const besks = [...t.matchAll(/<aktsomhetgrad_besk>([^<]+)<\/aktsomhetgrad_besk>/g)].map((x) => x[1].trim());
+    const { grads, besks } = await radonAt(lng, lat);
     if (!grads.length && !besks.length) {
+      // NGU maps land only, so a lake or a fjord really has no class. A fault
+      // looks the same, so the control point (Oslo, always classed) decides.
+      const ctl = await radonAt(CONTROLS.radon.lng, CONTROLS.radon.lat).catch(() => null);
+      if (!ctl || !ctl.grads.length) {
+        return failed(
+          "Not checked properly. NGU also returned nothing for a test point it always classes, so its answer here cannot be trusted."
+        );
+      }
       return { id: "radon", label: "Radon", inZone: false, detail: "No radon susceptibility mapped at this point.", severity: "none" };
     }
     const maxGrad = grads.length ? Math.max(...grads) : -1;
@@ -453,7 +513,7 @@ async function fetchRadon(lng, lat) {
       severity: elevated ? "high" : "none",
     };
   } catch {
-    return { id: "radon", label: "Radon", inZone: null, detail: "Lookup failed (NGU not reachable).", severity: "unknown" };
+    return failed("Lookup failed (NGU not reachable).");
   }
 }
 
@@ -532,8 +592,8 @@ export async function GET(request) {
           if (r.status === "fulfilled") all.push(...r.value.map((x) => ({ ...x, _svc: c.services[i] })));
           else failed++;
         });
-        const named = (r) => String(r.layerName || "").trim();
-        const hits = all.filter((r) => !COVERAGE_RE.test(named(r)) && (!c.zoneRe || c.zoneRe.test(named(r))));
+        const named = layerNameOf;
+        const hits = all.filter((r) => isZoneHit(c, r));
         // A hit from one source stands even if another source failed.
         if (hits.length > 0) {
           return { id: c.id, label: c.label, inZone: true, detail: detailFor(c.id, hits, all), severity: "high" };
@@ -551,10 +611,18 @@ export async function GET(request) {
             severity: "unknown",
           };
         }
-        // Clear of the zone — say how clear. Distance is what turns "not in a
-        // flood zone" into something a buyer can act on.
+        // Clear of the zone, if the services can be believed. The control
+        // lookups run alongside the distance query, so they add no wait.
+        // Distance is what turns "not in a flood zone" into something a buyer
+        // can act on.
         const specs = NEAREST[c.id];
-        const nearest = specs ? await nearestZoneM(specs, lng, lat) : null;
+        const [nearest, trusted] = await Promise.all([
+          specs ? nearestZoneM(specs, lng, lat) : null,
+          Promise.all(c.services.map((s) => controlStillAnswers(s, c))).then((oks) => oks.every(Boolean)),
+        ]);
+        if (!trusted) {
+          return { id: c.id, label: c.label, inZone: null, detail: UNTRUSTED_NVE, severity: "unknown" };
+        }
         // Dropping the buildings layer from the verdict should not drop the
         // signal. The two datasets genuinely disagree in places: at Drammen a
         // flood-exposed building sits within 50 m of a point whose nearest

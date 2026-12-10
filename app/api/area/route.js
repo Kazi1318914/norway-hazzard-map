@@ -7,6 +7,7 @@
 // a query intersects the real geometry regardless of zoom.
 import { inNorway } from "../../../lib/norway-border";
 import { NVE_SERVICES, SEA_DEFAULT, seaScenario } from "../../../lib/layers";
+import { CONTROLS, controlForService } from "../../../lib/controls";
 
 // One queryable hazard-polygon layer per map hazard layer.
 const HAZARDS = [
@@ -126,6 +127,31 @@ async function focusOf(h, lng, lat, radiusKm) {
   }
 }
 
+/** A count query's number, or null when the service did not really answer. */
+async function countAt(h, lng, lat, radiusKm) {
+  const r = await fetch(circleQueryUrl(h, lng, lat, radiusKm, { returnCountOnly: "true" }), {
+    signal: AbortSignal.timeout(20000),
+  });
+  const j = r.ok ? await r.json() : {};
+  return typeof j.count === "number" ? j.count : null;
+}
+
+/**
+ * A zero count is only believed if the same layer still counts its zone at the
+ * service's control point (lib/controls.js). An overloaded server can answer 0
+ * as readily as an error, and 0 shows as a green tick.
+ */
+async function zeroIsReal(h) {
+  const ctl = controlForService(h.service);
+  if (!ctl) return false;
+  try {
+    const n = await countAt(h, ctl.lng, ctl.lat, 0.05);
+    return n != null && n > 0;
+  } catch {
+    return false;
+  }
+}
+
 async function countInCircle(h, lng, lat, radiusKm) {
   try {
     // Count and focus run concurrently so the extra lookup does not slow the
@@ -140,7 +166,8 @@ async function countInCircle(h, lng, lat, radiusKm) {
     // that and an HTTP error leave count null, and present must then be null
     // too: the card shows null as "Lookup failed", but false as a green tick.
     const j = r.ok ? await r.json() : {};
-    const count = typeof j.count === "number" ? j.count : null;
+    let count = typeof j.count === "number" ? j.count : null;
+    if (count === 0 && !(await zeroIsReal(h))) count = null;
     const present = count == null ? null : count > 0;
     return { id: h.id, label: h.label, count, present, focus: present ? focus : null };
   } catch {
@@ -227,7 +254,18 @@ async function seaInCircle(lng, lat, radius, scenarioId) {
     if (hitsRes.status !== "fulfilled") return { ...base, count: null, present: null, focus: null };
     // An ExceptionReport carries no numberMatched: unknown, not "no surge".
     const m = hitsRes.value.match(/numberMatched="(\d+)"/);
-    const count = m ? parseInt(m[1], 10) : null;
+    let count = m ? parseInt(m[1], 10) : null;
+    // Zero is only believed if a 200 m circle in the Oslofjord, inside every
+    // scenario, still matches (lib/controls.js).
+    if (count === 0) {
+      const ctl = await fetch(wfsUrl(sc, CONTROLS.sea.lng, CONTROLS.sea.lat, 0.2, { resulttype: "hits" }), {
+        signal: AbortSignal.timeout(25000),
+      })
+        .then((r) => r.text())
+        .catch(() => "");
+      const cm = ctl.match(/numberMatched="(\d+)"/);
+      if (!cm || parseInt(cm[1], 10) < 1) count = null;
+    }
     const present = count == null ? null : count > 0;
     let focus = null;
     if (present && focusRes.status === "fulfilled") {
