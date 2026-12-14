@@ -237,38 +237,65 @@ async function fetchPlaceName(lng, lat) {
 
 /**
  * One close-up per hazard that is actually present, for the report's maps
- * page: { layerId, label, src, widthKm, note, size }. `items` are
- * { layerId, label, centre:[lng,lat], half, note | noteFor(whereLabel), needsPlace }.
- * A close-up whose image fails is left out rather than printed blank.
+ * page: { layerId, label, src, widthKm, note, size }, or, when the map cannot
+ * be drawn, { layerId, label, src: null, missing } with the reason. `items`
+ * are { layerId, label, centre:[lng,lat], half, note | noteFor(whereLabel),
+ * needsPlace, aimed }. `aimed` says the frame is centred on a point inside a
+ * zone (the site, or the area's focus point), so an overlay with nothing on it
+ * there is a fault and not just a zone outside the frame.
+ *
+ * A close-up without its zones is never printed: next to a "Found" verdict, a
+ * map with nothing on it reads as the opposite.
  */
 async function detailFigures(items, seaId, geoRing) {
-  const results = await Promise.all(
+  return Promise.all(
     items.map(async (it) => {
       const url = mapImageQuery(it.centre[0], it.centre[1], it.half, [it.layerId], null, true, PDF_DETAIL_PX, seaId, geoRing);
-      const [src, place] = await Promise.all([
-        fetchMapDataUrl(url),
+      const [img, place] = await Promise.all([
+        fetchMapImage(url),
         it.needsPlace ? fetchPlaceName(it.centre[0], it.centre[1]) : Promise.resolve(null),
       ]);
-      if (!src) return null;
+      const base = { layerId: it.layerId, label: it.label };
+      const who = (HAZARD_LAYERS.find((l) => l.id === it.layerId) || {}).provider || "The map server";
+      if (!img) return { ...base, src: null, missing: "This map could not be made, so it is left out. This does not change the result of the check." };
+      if (img.dropped.includes(it.layerId))
+        return { ...base, src: null, missing: `The zones could not be drawn: ${who} did not answer in time. This does not change the result of the check.` };
+      if (it.aimed && img.blank.includes(it.layerId))
+        return { ...base, src: null, missing: `The zones could not be drawn: ${who} sent back an empty map. This does not change the result of the check.` };
       const note = it.noteFor ? it.noteFor(placeLabel(place, it.centre[0], it.centre[1])) : it.note;
-      return { layerId: it.layerId, label: it.label, src, note, widthKm: groundWidthKm(it.half, it.centre[1]), size: PDF_DETAIL_PX };
+      return { ...base, src: img.src, note, widthKm: groundWidthKm(it.half, it.centre[1]), size: PDF_DETAIL_PX };
     })
   );
-  return results.filter(Boolean);
 }
 
-/** Fetch the composite and inline it as a data: URI. Returns null on any failure. */
-async function fetchMapDataUrl(query) {
+/** What the app tells the user when a close-up had to be left out of a report. */
+function missingMapsNote(closeups) {
+  const names = closeups.filter((c) => c.missing).map((c) => c.label);
+  if (!names.length) return "";
+  const list = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0];
+  return `The ${list} map${names.length > 1 ? "s" : ""} could not be drawn, so the report says so instead. Try the PDF again in a minute.`;
+}
+
+/**
+ * Fetch a composite map and inline it as a data: URI, with the overlays the
+ * server could not draw: { src, dropped: [ids], blank: [ids] }. Null on any
+ * failure of the image itself.
+ */
+async function fetchMapImage(query) {
   try {
     const res = await fetch(query, { signal: AbortSignal.timeout(45000) });
     if (!res.ok) return null;
+    const list = (h) => (res.headers.get(h) || "").split(",").map((x) => x.trim()).filter(Boolean);
+    const dropped = list("X-Overlays-Dropped");
+    const blank = list("X-Overlays-Blank");
     const blob = await res.blob();
-    return await new Promise((resolve) => {
+    const src = await new Promise((resolve) => {
       const fr = new FileReader();
       fr.onload = () => resolve(typeof fr.result === "string" ? fr.result : null);
       fr.onerror = () => resolve(null);
       fr.readAsDataURL(blob);
     });
+    return src ? { src, dropped, blank } : null;
   } catch {
     return null;
   }
@@ -1003,27 +1030,30 @@ export default function HazardMap() {
         const lyr = HAZARD_LAYERS.find((l) => l.id === id);
         const half = detailHalfFor(lyr, PDF_DETAIL_PX, halfPoint, risk.lat);
         // No caption: the scale bar gives the size, and the maps page says the
-        // red dot is the site.
-        return { layerId: id, label: lyr.label, centre: [risk.lng, risk.lat], half };
+        // red dot is the site. Aimed: the site is inside this zone.
+        return { layerId: id, label: lyr.label, centre: [risk.lng, risk.lat], half, aimed: true };
       });
       const link = mapLink(window.location.origin, { lng: risk.lng, lat: risk.lat, sea: seaId });
       // The overview is a plain location map, and the close-ups show each
       // hazard. Drawn with overlays as well, the overview came out identical
       // to the flood close-up at Sandnes (same 12 km extent, and surge does not
       // draw that wide), so the report showed the same map twice.
-      const [dataUrl, closeups, qr] = await Promise.all([
-        fetchMapDataUrl(mapImageQuery(risk.lng, risk.lat, halfPoint, [], null, true, PDF_MAP_PX, seaId)),
+      const [ov, closeups, qr] = await Promise.all([
+        fetchMapImage(mapImageQuery(risk.lng, risk.lat, halfPoint, [], null, true, PDF_MAP_PX, seaId)),
         detailFigures(detailItems, seaId),
         qrSvg(link),
       ]);
       const widthKm = groundWidthKm(halfPoint, risk.lat);
+      const notes = [];
       let overview;
-      if (dataUrl) {
-        overview = { src: dataUrl, widthKm, size: PDF_MAP_PX };
+      if (ov) {
+        overview = { src: ov.src, widthKm, size: PDF_MAP_PX };
       } else {
         overview = { html: pdfMapImageFallback(risk.lng, risk.lat, halfPoint, [], "pin"), widthKm };
-        setPdfErr("Map composite unavailable, so the report uses a basic map.");
+        notes.push("Map composite unavailable, so the report uses a basic map.");
       }
+      notes.push(missingMapsNote(closeups));
+      setPdfErr(notes.filter(Boolean).join(" "));
       showReport(
         "Site report",
         siteReportHtml({
@@ -1083,6 +1113,9 @@ export default function HazardMap() {
             centre,
             half,
             needsPlace: !!h.focus, // resolve a place name for the caption
+            // Aimed at a point on a zone. Without a focus the frame sits on the
+            // circle's centre, where the zone may well be out of view.
+            aimed: !!h.focus,
             noteFor: (where) =>
               (h.focus
                 ? `About ${span} km across, ${where}. This is a close-up, not the whole circle.`
@@ -1094,20 +1127,23 @@ export default function HazardMap() {
       const sea = (area.hazards || []).find((h) => h.id === "sea-level");
       const seaId = (sea && sea.scenario) || seaIdRef.current;
       const link = mapLink(window.location.origin, { lng: center[0], lat: center[1], radius: area.radius, sea: seaId });
-      const [dataUrl, closeups, centrePlace, qr] = await Promise.all([
-        fetchMapDataUrl(mapImageQuery(center[0], center[1], halfM, [], 1 / 1.15, true)),
+      const [ov, closeups, centrePlace, qr] = await Promise.all([
+        fetchMapImage(mapImageQuery(center[0], center[1], halfM, [], 1 / 1.15, true)),
         detailFigures(detailItems, seaId, { lng: center[0], lat: center[1], km: area.radius }),
         fetchPlaceName(center[0], center[1]),
         qrSvg(link),
       ]);
       const widthKm = groundWidthKm(halfM, center[1]);
+      const notes = [];
       let overview;
-      if (dataUrl) {
-        overview = { src: dataUrl, widthKm, size: PDF_MAP_PX };
+      if (ov) {
+        overview = { src: ov.src, widthKm, size: PDF_MAP_PX };
       } else {
         overview = { html: pdfMapImageFallback(center[0], center[1], halfM, [], { circleFrac: 1 / 1.15 }), widthKm };
-        setPdfErr("Map composite unavailable, so the report uses a basic map.");
+        notes.push("Map composite unavailable, so the report uses a basic map.");
       }
+      notes.push(missingMapsNote(closeups));
+      setPdfErr(notes.filter(Boolean).join(" "));
       const fileWhere = centrePlace ? areaWhere(centrePlace) : `${center[1].toFixed(4)} ${center[0].toFixed(4)}`;
       showReport(
         `Area report, ${area.radius} km`,

@@ -206,6 +206,18 @@ flattens the base map, overlays and markers into one opaque PNG, which the
 report then embeds as a data URI. The bug does not reproduce in headless Chrome,
 so a screenshot is not enough to test this.
 
+**A hazard map with its zones missing reads as "no hazard".** When NVE is slow,
+`api/mapimage` still returns the base map, just without the overlay. Printed as
+it was, that put a "Flood zones" close-up with nothing on it beside a "Found"
+verdict. The route now lists every overlay that failed in `X-Overlays-Dropped`
+and every one that came back without a single visible pixel in
+`X-Overlays-Blank`, since a struggling server can send an empty image as easily
+as an empty answer. It also stops caching such an image, so the CDN does not
+serve the incomplete map for a day. The report then prints a note in place of
+that close-up, and the app suggests trying again. A blank overlay only counts as
+a fault when the close-up is centred on a point inside the zone; an area
+close-up without a focus point can legitimately have the zone out of view.
+
 **Save as PDF names the file after the page, not the report.** The report lives
 in an iframe with its own `<title>`, but Chrome takes the file name from the top
 page, so every report used to save under the app's title. While a report is
