@@ -7,6 +7,7 @@
 import Icon from "./Icon";
 import { coordText } from "./MapReadouts";
 import { heightParts } from "../lib/elevation";
+import { warningLines, warningCaption } from "../lib/warnings";
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 
@@ -202,11 +203,17 @@ export function RiskCard({ risk, minimized, onToggleMin, onClose, onPdf, pdfBusy
               <span className="fact-k">
                 <Icon name="bolt" size={13} /> Warnings today
               </span>
-              <span className="fact-v sm">{w.county}</span>
-              <span className="fact-pills">
-                {w.flood && <span className={"pill lvl-" + w.flood}>Flood: {w.flood}</span>}
-                {w.landslide && <span className={"pill lvl-" + w.landslide}>Landslide: {w.landslide}</span>}
+              {/* Words and small dots rather than coloured pills, so a green
+                  level is not read as a cleared check (lib/warnings.js). */}
+              <span className="warns">
+                {warningLines(w).map((l) => (
+                  <span key={l.text} className="warn">
+                    <i className={"dot lvl-" + l.level} aria-hidden="true" />
+                    {l.text}
+                  </span>
+                ))}
               </span>
+              <span className="fact-c">{warningCaption(w)}</span>
             </div>
           )}
         </div>

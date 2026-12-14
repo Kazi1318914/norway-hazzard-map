@@ -42,10 +42,25 @@ hazard zones fall inside it.
 
 Either report can be exported to PDF. It opens in an overlay and hands itself to
 the browser's print dialog, so Save as PDF is the whole flow and there is no
-pop-up to unblock. The first page is the verdict and the hazard table, so it
-answers the question on its own. The maps follow: an overview of the location
-and one close-up per hazard that was actually found. Conditions and data sources
-come last.
+pop-up to unblock. The report looks like the result card: a header coloured by
+the verdict, tiles for the coordinates, ground height, today's warnings and the
+surge scenario, and the checks with the hazards found first. The first page also
+carries a small location map and the conditions, so it answers the question on
+its own, and a clean site usually fits on one A4 page. Page 2 has a close-up for
+each hazard that was found, each with a scale bar and a key to the provider's own
+map symbols, then the data sources. Every page is numbered.
+
+Each report has a QR code and a link back to the live map. They open the app on
+the same spot, or the same circle in an area report, with the surge scenario the
+report used:
+
+```
+/?lat=58.85152&lng=5.74435                    a point check
+/?lat=59.74412&lng=10.20377&r=10              a 10 km circle
+...&sea=stormflo1000ar_klimaar2100            a scenario other than the default
+```
+
+The app removes the parameters from the address bar once it has read them.
 
 Storm surge is scenario driven rather than a single extent. Pick a return period
 and a climate year, and the whole report re-scores against it. A site in Sandnes
@@ -95,13 +110,16 @@ app/
   api/geocode/       address search
   api/weather/       radar frame list
   api/earthquakes/   quake history
-components/HazardMap.jsx   the map, the UI, and the PDF builder
+components/HazardMap.jsx   the map and the UI; gathers the data for a report
 components/ResultCards.jsx the point and area result cards
 components/MapReadouts.jsx zoom meter and cursor readout
 components/Icon.jsx        the sidebar's line icons
 lib/layers.js              every layer definition lives here
 lib/elevation.js           height lookup and how to word it
 lib/controls.js            one known-positive point per data source
+lib/report.js              the printable site and area reports
+lib/warnings.js            how today's Varsom warnings are worded
+lib/legend-swatches.json   map key symbols, made by scripts/legend-swatches.mjs
 lib/norway-border.js       offline point-in-polygon border check
 ```
 
@@ -192,10 +210,26 @@ so a screenshot is not enough to test this.
 in an iframe with its own `<title>`, but Chrome takes the file name from the top
 page, so every report used to save under the app's title. While a report is
 open, the page title is set to something like "Site report, Havnegata 11,
-SANDNES, 2026-12-09", and it is put back when the report closes. To test the
+Sandnes, 2026-12-14", and it is put back when the report closes. To test the
 real print path without clicking through the dialog, start Chrome with
 `--kiosk-printing` and a throwaway profile whose saved print destination is
 Save as PDF. It writes the file straight to disk.
+
+**The map key has to use the providers' symbols, not the sidebar colours.**
+The report maps are NVE's, NGU's and Kartverket's own renderings, so flood is
+light blue, landslide zones are striped and snow avalanche areas are dotted. The
+colour dots in the sidebar are only labels. `scripts/legend-swatches.mjs` fetches
+NVE's legend symbols (20 px PNGs from each service's `legend` operation), reads
+the radon and surge squares out of the WMS legend images, blends them at the 75%
+opacity the maps use, and writes `lib/legend-swatches.json`. The file is checked
+in, so a report never waits for a legend. Run the script again if a provider
+changes its symbols.
+
+**Chrome prints its own header and footer unless the page fills those boxes.**
+With "Headers and footers" ticked in the print dialog, Chrome adds the date, the
+title, the URL and its own page numbers. The report defines CSS page margin
+boxes instead: the place and "Page 1 of 2" at the bottom, and an empty box at the
+top. Any defined top box, even an empty one, stops Chrome's header from printing.
 
 **A flood zone's return period is in the layer name, not its attributes.** The
 `gjentaksinterval` field holds the climate year on the climate-adjusted layer, so
