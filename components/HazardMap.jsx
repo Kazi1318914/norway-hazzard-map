@@ -5,7 +5,18 @@ import { createPortal } from "react-dom";
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { HAZARD_LAYERS, BASEMAPS, INITIAL_VIEW, SEA_DEFAULT, SEA_GROUPS, seaScenario, seaTiles } from "../lib/layers";
-import { heightPhrase } from "../lib/elevation";
+import {
+  siteReportHtml,
+  areaReportHtml,
+  pdfFileTitle,
+  reportStamp,
+  areaWhere,
+  placeLabel,
+  groundWidthKm,
+  mapLink,
+  qrSvg,
+  esc,
+} from "../lib/report";
 import { PortalControl, ZoomMeter, CursorReadout } from "./MapReadouts";
 import Icon from "./Icon";
 import { RiskCard, AreaCard } from "./ResultCards";
@@ -93,8 +104,37 @@ function circlePolygon(center, radiusKm, steps = 72) {
   return { type: "Feature", geometry: { type: "Polygon", coordinates: [coords] } };
 }
 
-// ---- PDF report helpers (module-level) ----
-const esc = (s) => String(s == null ? "" : s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+/**
+ * The spot a report's link or QR code points at (mapLink in lib/report.js):
+ * ?lat=&lng=, plus r= in km for an area and sea= for a surge scenario other
+ * than the default. Null when the page was opened without one, or with values
+ * that make no sense. An unknown scenario falls back to the default.
+ */
+function linkedSpot() {
+  if (typeof window === "undefined") return null;
+  const q = new URLSearchParams(window.location.search);
+  const lat = parseFloat(q.get("lat"));
+  const lng = parseFloat(q.get("lng"));
+  if (!isFinite(lat) || !isFinite(lng) || Math.abs(lat) > 85 || Math.abs(lng) > 180) return null;
+  const r = parseFloat(q.get("r"));
+  // Snapped to the radius slider's steps: 5 to 50 km in fives.
+  const radius = isFinite(r) && r > 0 ? Math.min(50, Math.max(5, Math.round(r / 5) * 5)) : null;
+  const sea = q.get("sea");
+  return { lng, lat, radius, sea: sea ? seaScenario(sea).id : null };
+}
+
+/**
+ * Kartverket writes post towns in capitals ("SANDNES"). In the search box and a
+ * report title "Sandnes" reads better, and "MO I RANA" becomes "Mo i Rana".
+ */
+function townCase(s) {
+  const small = new Set(["i", "på", "og"]);
+  return String(s || "")
+    .toLowerCase()
+    .replace(/(^|[\s-])(\p{L}+)/gu, (m, sep, w) => sep + (sep && small.has(w) ? w : w[0].toUpperCase() + w.slice(1)));
+}
+
+// ---- PDF report helpers (module-level). The page itself is built in lib/report.js. ----
 function toMerc3857(lng, lat) {
   const R = 6378137;
   return { x: (R * lng * Math.PI) / 180, y: R * Math.log(Math.tan(Math.PI / 4 + (lat * Math.PI) / 360)) };
@@ -181,47 +221,6 @@ function apartKm(lng1, lat1, lng2, lat2) {
   return Math.hypot((lng2 - lng1) * kx, (lat2 - lat1) * 110.57);
 }
 
-/** Ground width of a mercator half-extent, in km (mercator metres shrink by cos(lat)). */
-function groundWidthKm(halfMerc, lat) {
-  return (2 * halfMerc * Math.cos((lat * Math.PI) / 180)) / 1000;
-}
-
-/** "22 Aug 2026 at 17:28" — readable, and unambiguous about day vs month. */
-function reportStamp(d = new Date()) {
-  const date = d.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" });
-  const time = d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-  return `${date} at ${time}`;
-}
-
-/** "1 zone" / "3 zones" — avoids the robotic "zone(s)". */
-function plural(n, word) {
-  return `${n} ${word}${n === 1 ? "" : "s"}`;
-}
-
-/**
- * Icon cell for a report row. `found` is true, false, or null when the lookup
- * failed. Null must not get the green tick: a printed report that ticks a check
- * which never ran reads as a clean bill of health.
- */
-function pdfIconCell(found) {
-  if (found === true) return `<td class="ic hit">&#9888;</td>`;
-  if (found === null || found === undefined) return `<td class="ic unk">?</td>`;
-  return `<td class="ic ok">&#10003;</td>`;
-}
-
-/**
- * Readable location for a report header: "Fretheim, Aurland". Adds the
- * municipality when it differs from the place name, and degrades to just the
- * municipality, or to nothing, when the name lookup comes back empty.
- */
-function areaWhere(place) {
-  if (!place) return "an unnamed location";
-  const parts = [];
-  if (place.name) parts.push(place.name);
-  if (place.municipality && place.municipality !== place.name) parts.push(place.municipality);
-  return parts.length ? parts.join(", ") : "an unnamed location";
-}
-
 /** Nearest meaningful place name, or null. Never throws. */
 async function fetchPlaceName(lng, lat) {
   try {
@@ -237,85 +236,25 @@ async function fetchPlaceName(lng, lat) {
 }
 
 /**
- * Human-readable "where is this" phrase for a detail-map caption. Prefers a
- * place name, but keeps the distance visible when the name is not right at the
- * point — a label 2 km away must not read as the exact spot. Returns the whole
- * phrase (including the preposition) so the wording stays grammatical. Falls
- * back to coordinates when no name resolves.
- */
-function placeLabel(place, lng, lat) {
-  if (!place) return `at ${lat.toFixed(4)}, ${lng.toFixed(4)}`;
-  if (place.distanceM >= 1200) return `${(place.distanceM / 1000).toFixed(1)} km from ${place.name}`;
-  return `near ${place.name}`;
-}
-
-/**
- * One detail map per hazard that is actually present, as <figure> strings for
- * the maps grid. `items` are
- * { layerId, label, centre:[lng,lat], half, noteFor(whereLabel) }.
+ * One close-up per hazard that is actually present, for the report's maps
+ * page: { layerId, label, src, widthKm, note, size }. `items` are
+ * { layerId, label, centre:[lng,lat], half, note | noteFor(whereLabel), needsPlace }.
+ * A close-up whose image fails is left out rather than printed blank.
  */
 async function detailFigures(items, seaId, geoRing) {
   const results = await Promise.all(
     items.map(async (it) => {
       const url = mapImageQuery(it.centre[0], it.centre[1], it.half, [it.layerId], null, true, PDF_DETAIL_PX, seaId, geoRing);
-      const [dataUrl, place] = await Promise.all([
+      const [src, place] = await Promise.all([
         fetchMapDataUrl(url),
         it.needsPlace ? fetchPlaceName(it.centre[0], it.centre[1]) : Promise.resolve(null),
       ]);
-      if (!dataUrl) return null;
+      if (!src) return null;
       const note = it.noteFor ? it.noteFor(placeLabel(place, it.centre[0], it.centre[1])) : it.note;
-      return { ...it, dataUrl, note };
+      return { layerId: it.layerId, label: it.label, src, note, widthKm: groundWidthKm(it.half, it.centre[1]), size: PDF_DETAIL_PX };
     })
   );
-  return results
-    .filter(Boolean)
-    .map(
-      (r) =>
-        `<figure class="dfig">` +
-        `<img width="${PDF_DETAIL_PX}" height="${PDF_DETAIL_PX}" src="${r.dataUrl}" alt="${esc(r.label)} detail"/>` +
-        `<figcaption><b>${esc(r.label)}</b><br>${esc(r.note)}</figcaption>` +
-        `</figure>`
-    );
-}
-
-/**
- * The maps section. It starts on its own page, after the summary page that holds
- * the verdict and the hazard table.
- *
- * With close-ups, the overview takes the first cell of the same 2-up grid. Printed
- * full width it filled most of a page on its own, so a site with two hazards ran
- * to four half-empty pages. In the grid, the overview and up to three close-ups
- * share one page. Without close-ups the overview prints full width.
- */
-function mapsSectionHtml(overviewHtml, overviewNote, detailFigs) {
-  if (!detailFigs.length) {
-    return `<section class="maps-page"><h2>Map</h2>${overviewHtml}<p class="mapnote">${esc(overviewNote)}</p></section>`;
-  }
-  const overview =
-    `<figure class="dfig">${overviewHtml}` +
-    `<figcaption><b>Overview</b><br>${esc(overviewNote)}</figcaption></figure>`;
-  return `<section class="maps-page"><h2>Maps</h2><div class="dgrid">${overview}${detailFigs.join("")}</div></section>`;
-}
-
-/** Local date as 2026-12-09. */
-function isoDay(d = new Date()) {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-}
-
-/**
- * Title for the app page while a report is open, which Chrome's Save as PDF
- * uses as the file name. It takes the top-level page title, not the report
- * iframe's <title>, so without this every report saved as "Norway Hazard Map —
- * natural-disaster risk for real estate.pdf". Characters that are not allowed in
- * file names are replaced.
- */
-function pdfFileTitle(kind, where) {
-  const place = String(where || "")
-    .replace(/[\\/:*?"<>|]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 80);
-  return [kind, place, isoDay()].filter(Boolean).join(", ");
+  return results.filter(Boolean);
 }
 
 /** Fetch the composite and inline it as a data: URI. Returns null on any failure. */
@@ -333,15 +272,6 @@ async function fetchMapDataUrl(query) {
   } catch {
     return null;
   }
-}
-
-/**
- * The good path: ONE flat opaque bitmap, sized by width/height attributes so the
- * intrinsic ratio resolves without `aspect-ratio`, and with no positioning,
- * transparency or stacking for the print rasterizer to get wrong.
- */
-function flatMapHtml(dataUrl) {
-  return `<div class="mapwrap"><img class="flat" width="${PDF_MAP_PX}" height="${PDF_MAP_PX}" src="${dataUrl}" alt="map"/></div>`;
 }
 
 /**
@@ -370,125 +300,6 @@ function pdfMapImageFallback(lng, lat, halfMeters, overlayIds, decor) {
     `<circle cx="50" cy="50" r="1.6" fill="#dc2626" stroke="#ffffff" stroke-width="0.6"/>` +
     `</svg>`;
   return `<div class="mapwrap stack"><img class="base" width="640" height="640" src="${esc(base)}" alt="map"/>${overlays}${svg}</div>`;
-}
-const REPORT_CSS = `
-/* Scenario meanings, so a printed report explains its own jargon. */
-td .note{display:block;margin-top:2px;font-size:.78em;color:#6b7280;line-height:1.35}
-  *{box-sizing:border-box;-webkit-print-color-adjust:exact;print-color-adjust:exact}
-  body{font:13px/1.5 -apple-system,system-ui,"Segoe UI",Roboto,sans-serif;color:#111827;max-width:760px;margin:0 auto;padding:0 22px 28px}
-  .band{background:#0b3d6b;color:#fff;margin:0 -22px 16px;padding:20px 22px}
-  .band h1{margin:0;font-size:21px} .band p{margin:3px 0 0;opacity:.85;font-size:13px}
-  .meta{color:#6b7280;font-size:12px;margin:0 0 14px}
-  h2{font-size:14px;margin:22px 0 8px;border-bottom:2px solid #e5e7eb;padding-bottom:4px}
-  .verdict{font-size:16px;font-weight:700;margin:6px 0 10px}
-  .verdict.bad{color:#b91c1c} .verdict.ok{color:#15803d} .verdict.unk{color:#b45309}
-  .verdict-note{margin:-6px 0 10px;font-size:12.5px;color:#4b5563}
-  /* Safety net: a hazard table must move whole rather than orphan one row. */
-  table{border-collapse:collapse;width:100%;break-inside:avoid;page-break-inside:avoid}
-  td{border-bottom:1px solid #eee;padding:7px 6px;vertical-align:top;font-size:12.5px}
-  td.ic{width:20px} td.ic.hit{color:#b91c1c} td.ic.ok{color:#15803d} td.ic.unk{color:#b45309;font-weight:700}
-  td.lab{font-weight:600;white-space:nowrap}
-  ul{margin:6px 0;padding-left:18px} li{margin:2px 0;font-size:12.5px}
-  .src{font-size:12px;line-height:1.5;color:#374151;margin:6px 0 0;max-width:60em}
-  .pill{display:inline-block;font-size:11px;font-weight:700;padding:1px 7px;border-radius:99px;text-transform:capitalize}
-  .lvl-green{background:#dcfce7;color:#166534}.lvl-yellow{background:#fef9c3;color:#854d0e}.lvl-orange{background:#ffedd5;color:#9a3412}.lvl-red{background:#fee2e2;color:#b91c1c}
-  /* Flat path: a single in-flow bitmap. No position, no aspect-ratio, no
-     overflow clip, no stacking context — nothing for the print rasterizer to
-     composite incorrectly. width/height attrs on the <img> supply the ratio. */
-  /* Capped in mm, not px: at 760px body width a full-width map would print
-     ~188mm tall. Full width is only used when there are no close-ups, and at
-     120mm the conditions and sources still fit under it on Letter as well as
-     A4, so a clean site is two pages. At 140mm Letter needed a third. */
-  .mapwrap{margin:0 auto 4px;max-width:120mm;break-inside:avoid;page-break-inside:avoid}
-  .mapnote{font-size:11px;line-height:1.35;color:#4b5563;text-align:center;margin:4px 0 0}
-  .mapwrap img.flat{display:block;width:100%;height:auto;border:1px solid #d1d5db}
-  /* Degraded path only (pdfMapImageFallback). */
-  .mapwrap.stack{position:relative;width:100%;aspect-ratio:1/1;border:1px solid #d1d5db;overflow:hidden;background:#eef2f7}
-  .mapwrap.stack img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
-  .mapwrap.stack .ov{opacity:.75}
-  .mapwrap.stack .dec{position:absolute;inset:0;width:100%;height:100%}
-  /* Maps after the summary page: overview plus close-ups, 2-up, each figure
-     kept whole so a row that doesn't fit moves to the next page instead of
-     being sliced. */
-  .maps-page{break-before:page;page-break-before:always}
-  .dgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:8px}
-  .dfig{margin:0;break-inside:avoid;page-break-inside:avoid}
-  .dfig .mapwrap{max-width:none;margin:0}
-  .dfig img{display:block;width:100%;height:auto;border:1px solid #d1d5db}
-  .dfig figcaption{font-size:11px;line-height:1.35;color:#4b5563;margin-top:4px}
-  /* Context + sources + disclaimer stay together, and start a fresh page when
-     there are close-ups. */
-  .tail{break-inside:avoid;page-break-inside:avoid}
-  .tail-page{break-before:page;page-break-before:always}
-  .tail-page ul,.tail-page h2{break-inside:avoid;page-break-inside:avoid}
-  .foot{margin-top:20px;border-top:1px solid #ddd;padding-top:10px;color:#6b7280;font-size:11px;break-inside:avoid;page-break-inside:avoid}
-  a{color:#2563eb;text-decoration:none}
-  h2{break-after:avoid}
-  @page{margin:14mm}
-  @media print{.band{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
-`;
-/**
- * Data sources, written as prose rather than a bolded label-and-value list: the
- * list form reads like generated filler. Each report names only what it shows,
- * so the area report, which has no warnings or weather, does not credit them.
- */
-function sourcesHtml({ warnings, weather, height }) {
-  return (
-    `<p class="src">` +
-    `Flood, landslide, snow avalanche and rock avalanche zones come from NVE (<a href="https://www.nve.no">nve.no</a>)` +
-    (warnings ? `, and the daily warnings from NVE's Varsom service (<a href="https://www.varsom.no">varsom.no</a>)` : "") +
-    `. Statens vegvesen maps the quick-clay areas and NVE publishes them. ` +
-    `Radon classes come from NGU (<a href="https://www.ngu.no">ngu.no</a>), storm surge and sea level rise from ` +
-    `Kartverket, and earthquake records from the USGS (<a href="https://earthquake.usgs.gov">earthquake.usgs.gov</a>). ` +
-    (weather ? `Temperature, wind and rainfall come from Open-Meteo (<a href="https://open-meteo.com">open-meteo.com</a>). ` : "") +
-    `The base map, addresses${height ? ", place names and ground height" : " and place names"} come from Kartverket (<a href="https://www.kartverket.no">kartverket.no</a>).` +
-    `</p>`
-  );
-}
-/**
- * The report is rendered into an on-page iframe rather than a popup window.
- *
- * window.open() was the obvious approach and it was the wrong one. Pop-up
- * blockers kill it, Chrome's transient user activation expires about 5 seconds
- * after the click so a slow map composite loses the right to open a window at
- * all, and embedded browsers refuse it outright. An iframe needs no permission,
- * cannot be blocked, and prints the same: the report's own script calls
- * window.print() inside the frame, so the dialog covers the frame's document and
- * not the app around it.
- */
-/**
- * Page order: the summary (verdict, hazard table, warnings) on page 1, so the
- * first page answers the question on its own. Then the maps (`mapsHtml`), which
- * start a new page. Then `tailHtml` (context) plus sources and the disclaimer as
- * one block that is never split. When there are close-ups that block starts a
- * new page too; without them it follows the map if it fits.
- */
-function buildReportHtml({ title, subtitle, locLine, summaryHtml, mapsHtml, tailHtml, tailOnNewPage, sources }) {
-  return (
-    `<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title><style>${REPORT_CSS}</style></head><body>` +
-    `<div class="band"><h1>${esc(title)}</h1><p>${esc(subtitle)}</p></div>` +
-    `<p class="meta">${locLine}</p>${summaryHtml}${mapsHtml}` +
-    `<section class="tail${tailOnNewPage ? " tail-page" : ""}">` +
-    `${tailHtml || ""}` +
-    `<h2>Data sources</h2>${sourcesHtml(sources)}` +
-    `<p class="foot">This is a screening report. It does not replace a geotechnical assessment by a qualified engineer. Generated by the Norway Hazard Map.</p>` +
-    `</section>` +
-    `<script>
-      var done=false;
-      function go(){ if(done) return; done=true; try{ window.focus(); window.print(); }catch(e){} }
-      function imagesReady(){
-        var imgs=[].slice.call(document.images);
-        return Promise.all(imgs.map(function(im){
-          if(im.complete && im.naturalWidth>0) return Promise.resolve();
-          return new Promise(function(res){ im.addEventListener('load',res); im.addEventListener('error',res); });
-        }));
-      }
-      // Print only once every image has actually finished loading (slow tiles/VPN).
-      imagesReady().then(function(){ setTimeout(go, 350); });
-      setTimeout(go, 20000); // safety cap if an image hangs
-    </script>` +
-    `</body></html>`
-  );
 }
 
 const EMPTY_TL = { step: 0, max: 0, playing: false };
@@ -666,7 +477,7 @@ export default function HazardMap() {
     seaIdRef.current = id;
     applySeaScenario(mapRef.current, id);
     // Any open verdict was scored against the old scenario, so re-score it.
-    if (mode === "point" && risk && !risk.outside && isFinite(risk.lng)) scoreLocation(risk.lng, risk.lat, false);
+    if (mode === "point" && risk && !risk.outside && isFinite(risk.lng)) scoreLocation(risk.lng, risk.lat, false, risk.address);
     if (mode === "area" && areaCenterRef.current) fetchArea(areaCenterRef.current, areaRadiusRef.current);
   }
 
@@ -794,7 +605,10 @@ export default function HazardMap() {
   }, [tl.quakes.playing, tl.snow.playing, tl.radar.playing]);
 
   // ---- shared point scoring ----
-  const scoreLocation = useCallback(async (lng, lat, fly) => {
+  // `address` is the search result the user picked for this spot. It travels
+  // with the result, so the PDF names this spot and not whatever is still in
+  // the search box after a later click on the map.
+  const scoreLocation = useCallback(async (lng, lat, fly, address = null) => {
     const map = mapRef.current;
     if (!map) return;
     if (fly) map.flyTo({ center: [lng, lat], zoom: Math.max(map.getZoom(), 13), duration: 1200 });
@@ -805,10 +619,10 @@ export default function HazardMap() {
     // stays the user's own choice.
     if (isCompact()) setPanelOpen(false);
     setRiskMin(false);
-    setRisk({ loading: true, lng, lat });
+    setRisk({ loading: true, lng, lat, address });
     try {
       const res = await fetch(`/api/risk?lng=${lng}&lat=${lat}&from=${quakeStartRef.current}&sea=${seaIdRef.current}`);
-      setRisk({ ...(await res.json()), loading: false });
+      setRisk({ ...(await res.json()), address, loading: false });
     } catch {
       setRisk({ error: true, loading: false });
     }
@@ -883,14 +697,43 @@ export default function HazardMap() {
     return ok ? pad : 60;
   }
 
+  /** Screen a circle around `c` at the current radius: map click or report link. */
+  function startArea(c) {
+    areaCenterRef.current = c;
+    if (isCompact()) setPanelOpen(false);
+    setAreaMin(false);
+    drawCircle(c, areaRadiusRef.current);
+    fitCircle(c, areaRadiusRef.current);
+    fetchArea(c, areaRadiusRef.current);
+  }
+
+  /** Open the spot from a report link: its surge scenario, then the point check or the circle. */
+  function openSpot(spot) {
+    if (spot.sea && spot.sea !== seaIdRef.current) {
+      setSeaId(spot.sea);
+      seaIdRef.current = spot.sea;
+      applySeaScenario(mapRef.current, spot.sea);
+    }
+    if (spot.radius) {
+      selectMode("area");
+      areaRadiusRef.current = spot.radius;
+      setAreaRadius(spot.radius);
+      startArea([spot.lng, spot.lat]);
+    } else {
+      scoreLocation(spot.lng, spot.lat, false);
+    }
+  }
+
   // ---- init map once ----
   useEffect(() => {
     if (mapRef.current) return;
+    // A report's link opens the map on its spot instead of the whole country.
+    const spot = linkedSpot();
     const map = new maplibregl.Map({
       container: mapContainer.current,
       style: buildStyle(basemap, visible),
-      center: INITIAL_VIEW.center,
-      zoom: INITIAL_VIEW.zoom,
+      center: spot ? [spot.lng, spot.lat] : INITIAL_VIEW.center,
+      zoom: spot ? (spot.radius ? 9 : 13) : INITIAL_VIEW.zoom,
       minZoom: INITIAL_VIEW.minZoom,
       maxZoom: INITIAL_VIEW.maxZoom,
       attributionControl: { compact: true },
@@ -910,18 +753,21 @@ export default function HazardMap() {
     map.on("zoomend", () => setZoom(map.getZoom()));
     map.on("click", (e) => {
       if (modeRef.current === "area") {
-        const c = [e.lngLat.lng, e.lngLat.lat];
-        areaCenterRef.current = c;
-        if (isCompact()) setPanelOpen(false);
-        setAreaMin(false);
-        drawCircle(c, areaRadiusRef.current);
-        fitCircle(c, areaRadiusRef.current);
-        fetchArea(c, areaRadiusRef.current);
+        startArea([e.lngLat.lng, e.lngLat.lat]);
       } else {
         scoreLocation(e.lngLat.lng, e.lngLat.lat, false);
       }
     });
     map.getCanvas().style.cursor = "crosshair";
+    if (spot) {
+      // Drop the parameters, so a reload or a copied address does not jump
+      // back to this spot after the user has moved on.
+      window.history.replaceState(null, "", window.location.pathname);
+      // The circle and the surge scenario need the style's sources, so wait
+      // for the style, but not for "load": that waits for the first tiles too,
+      // and a slow NVE server can hold those back for a minute.
+      map.once("style.load", () => openSpot(spot));
+    }
 
     const quakePopup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, className: "quake-popup" });
     map.on("mouseenter", "earthquakes", (e) => {
@@ -1049,9 +895,10 @@ export default function HazardMap() {
     clearTimeout(searchTimer.current);
     searchSeq.current++;
     setSearching(false);
-    setQuery(`${r.text}, ${r.place}`);
+    const address = `${r.text}, ${townCase(r.place)}`;
+    setQuery(address);
     setResults([]);
-    scoreLocation(r.lon, r.lat, true);
+    scoreLocation(r.lon, r.lat, true, address);
   }
   function closeRisk() {
     setRisk(null);
@@ -1088,6 +935,15 @@ export default function HazardMap() {
   }
 
   /**
+   * The report is rendered into an on-page iframe rather than a popup window.
+   * window.open() was the obvious approach and it was the wrong one. Pop-up
+   * blockers kill it, Chrome's transient user activation expires about 5
+   * seconds after the click so a slow map composite loses the right to open a
+   * window at all, and embedded browsers refuse it outright. An iframe needs no
+   * permission, cannot be blocked, and prints the same: the report's own script
+   * calls window.print() inside the frame, so the dialog covers the frame's
+   * document and not the app around it.
+   *
    * `fileTitle` becomes the page title while the report is open, because Save
    * as PDF names the file after it (see pdfFileTitle). It is set here, before
    * the iframe exists, so it is in place by the time the report's own script
@@ -1118,19 +974,22 @@ export default function HazardMap() {
     f.contentWindow.print();
   }
 
-  // Rich PDF for the point report.
+  // PDF for the point report (the page itself is built in lib/report.js).
   async function exportPdf() {
     if (!risk || risk.loading || risk.error || risk.outside || pdfBusy) return;
     setPdfBusy(true);
     setPdfErr("");
     try {
-      // Prefer the address the user typed; if they clicked the map instead,
-      // name the place rather than printing coordinates.
-      const sitePlace = query ? null : await fetchPlaceName(risk.lng, risk.lat);
-      const loc = query ? esc(query) : esc(areaWhere(sitePlace));
+      // The address the user picked for this spot, if any. If they clicked the
+      // map instead, name the place rather than printing coordinates.
+      const sitePlace = risk.address ? null : await fetchPlaceName(risk.lng, risk.lat);
+      const place = risk.address || areaWhere(sitePlace);
       // Plain text for the file name; coordinates when no place name resolved,
       // since "an unnamed location" is no use in a file list.
-      const fileWhere = query || (sitePlace ? areaWhere(sitePlace) : `${risk.lat.toFixed(4)} ${risk.lng.toFixed(4)}`);
+      const fileWhere = risk.address || (sitePlace ? areaWhere(sitePlace) : `${risk.lat.toFixed(4)} ${risk.lng.toFixed(4)}`);
+      // The scenario this verdict was scored against.
+      const sea = risk.hazards.find((h) => h.id === "sea-level");
+      const seaId = (sea && sea.scenario) || seaIdRef.current;
       // Close-ups only for hazards actually present, so a clean site never
       // gets a hazard map under a "No mapped hazards" verdict.
       const present = risk.hazards
@@ -1140,83 +999,42 @@ export default function HazardMap() {
       // Latitude-correct the half-extent so 6 km means 6 km on the ground
       // (web-mercator metres shrink by cos(lat)).
       const halfPoint = 6000 / Math.cos((risk.lat * Math.PI) / 180);
-      // Overview map + one detail map per hazard actually present, in parallel.
       const detailItems = present.map((id) => {
         const lyr = HAZARD_LAYERS.find((l) => l.id === id);
         const half = detailHalfFor(lyr, PDF_DETAIL_PX, halfPoint, risk.lat);
-        return {
-          layerId: id,
-          label: lyr.label,
-          centre: [risk.lng, risk.lat],
-          half,
-          note: `About ${groundWidthKm(half, risk.lat).toFixed(1)} km across, centred on the site.`,
-        };
+        // No caption: the scale bar gives the size, and the maps page says the
+        // red dot is the site.
+        return { layerId: id, label: lyr.label, centre: [risk.lng, risk.lat], half };
       });
-      // The overview is a plain location map. The close-ups beside it show each
+      const link = mapLink(window.location.origin, { lng: risk.lng, lat: risk.lat, sea: seaId });
+      // The overview is a plain location map, and the close-ups show each
       // hazard. Drawn with overlays as well, the overview came out identical
       // to the flood close-up at Sandnes (same 12 km extent, and surge does not
-      // draw that wide), so the page showed the same map twice.
-      const [dataUrl, detailFigs] = await Promise.all([
-        fetchMapDataUrl(mapImageQuery(risk.lng, risk.lat, halfPoint, [], null, true, PDF_MAP_PX, seaIdRef.current)),
-        detailFigures(detailItems, seaIdRef.current),
+      // draw that wide), so the report showed the same map twice.
+      const [dataUrl, closeups, qr] = await Promise.all([
+        fetchMapDataUrl(mapImageQuery(risk.lng, risk.lat, halfPoint, [], null, true, PDF_MAP_PX, seaId)),
+        detailFigures(detailItems, seaId),
+        qrSvg(link),
       ]);
-      let mapHtml;
+      const widthKm = groundWidthKm(halfPoint, risk.lat);
+      let overview;
       if (dataUrl) {
-        mapHtml = flatMapHtml(dataUrl);
+        overview = { src: dataUrl, widthKm, size: PDF_MAP_PX };
       } else {
-        mapHtml = pdfMapImageFallback(risk.lng, risk.lat, halfPoint, [], "pin");
+        overview = { html: pdfMapImageFallback(risk.lng, risk.lat, halfPoint, [], "pin"), widthKm };
         setPdfErr("Map composite unavailable, so the report uses a basic map.");
       }
-      // No claim about what the overview shades: at 12 km several layers are
-      // past their scale gate (snow and surge draw nothing), which is why each
-      // hazard gets its own close-up.
-      const overviewNote = `About ${groundWidthKm(halfPoint, risk.lat).toFixed(0)} km across, centred on the site.`;
-      const hazRows = risk.hazards
-        .map(
-          (h) =>
-            `<tr>${pdfIconCell(h.inZone)}<td class="lab">${esc(h.label)}</td><td>${esc(h.detail)}` +
-            `${h.note ? `<span class="note">${esc(h.note)}</span>` : ""}</td></tr>`
-        )
-        .join("");
-      const w = risk.warnings;
-      const warnHtml =
-        w && (w.flood || w.landslide)
-          ? `<h2>Today's warnings for ${esc(w.county)}</h2><p>Flood <span class="pill lvl-${esc(w.flood)}">${esc(w.flood || "n/a")}</span> &nbsp; Landslide <span class="pill lvl-${esc(w.landslide)}">${esc(w.landslide || "n/a")}</span></p>`
-          : "";
-      const c = risk.context || {};
-      const ctx = [
-        c.weather
-          ? `<li>Weather ${c.weather.observedAt ? `recorded ${esc(c.weather.observedAt)}` : "right now"}: ${esc(c.weather.text)}</li>`
-          : "",
-        c.climate ? `<li>Rainfall over the past year: ${esc(c.climate)}</li>` : "",
-        c.quakes ? `<li>Earthquakes nearby: ${esc(c.quakes)}</li>` : "",
-      ].join("");
-      const unk = risk.unknownCount || 0;
-      // Left out when the lookup failed or found nothing: a report line saying
-      // "height lookup failed" adds nothing to a hazard screening.
-      const hasHeight = !!risk.height && risk.height.kind !== "failed" && risk.height.kind !== "none";
-      const verdict =
-        risk.overall === "at-risk"
-          ? `<div class="verdict bad">&#9888; This site falls inside ${risk.hitCount} mapped hazard zone${risk.hitCount > 1 ? "s" : ""}</div>` +
-            (unk ? `<p class="verdict-note">${plural(unk, "other check")} could not be completed.</p>` : "")
-          : risk.overall === "incomplete"
-          ? `<div class="verdict unk">? Not cleared: ${plural(unk, "check")} could not be completed</div>` +
-            `<p class="verdict-note">The checks that ran found nothing, but this site has not been fully screened.</p>`
-          : `<div class="verdict ok">&#10003; No mapped hazard zone covers this site</div>`;
       showReport(
         "Site report",
-        buildReportHtml({
-          title: "Norway Hazard Map: Site Report",
-          subtitle: "Natural hazard screening for one property",
-          locLine:
-            `Site: <b>${loc}</b> (${risk.lat.toFixed(5)}, ${risk.lng.toFixed(5)}). ` +
-            (hasHeight ? `${esc(heightPhrase(risk.height, { long: true }))}. ` : "") +
-            `Prepared ${esc(reportStamp())}.`,
-          summaryHtml: `${verdict}<h2>Hazard zones</h2><table>${hazRows}</table>${warnHtml}`,
-          mapsHtml: mapsSectionHtml(mapHtml, overviewNote, detailFigs),
-          tailHtml: ctx ? `<h2>Conditions and history</h2><ul>${ctx}</ul>` : "",
-          tailOnNewPage: detailFigs.length > 0,
-          sources: { warnings: !!warnHtml, weather: !!(c.weather || c.climate), height: hasHeight },
+        siteReportHtml({
+          ...risk,
+          place,
+          stamp: reportStamp(),
+          seaLabel: (sea && sea.scenarioLabel) || seaScenario(seaId).label,
+          overview,
+          closeups,
+          link,
+          qr,
         }),
         pdfFileTitle("Site report", fileWhere)
       );
@@ -1225,7 +1043,7 @@ export default function HazardMap() {
     }
   }
 
-  // Rich PDF for the area report.
+  // PDF for the area report.
   async function exportAreaPdf() {
     if (!area || area.loading || area.error || area.outside || pdfBusy) return;
     setPdfBusy(true);
@@ -1273,57 +1091,37 @@ export default function HazardMap() {
           };
         })
         .filter(Boolean);
-      const [dataUrl, detailFigs, centrePlace] = await Promise.all([
+      const sea = (area.hazards || []).find((h) => h.id === "sea-level");
+      const seaId = (sea && sea.scenario) || seaIdRef.current;
+      const link = mapLink(window.location.origin, { lng: center[0], lat: center[1], radius: area.radius, sea: seaId });
+      const [dataUrl, closeups, centrePlace, qr] = await Promise.all([
         fetchMapDataUrl(mapImageQuery(center[0], center[1], halfM, [], 1 / 1.15, true)),
-        detailFigures(detailItems, seaIdRef.current, { lng: center[0], lat: center[1], km: area.radius }),
+        detailFigures(detailItems, seaId, { lng: center[0], lat: center[1], km: area.radius }),
         fetchPlaceName(center[0], center[1]),
+        qrSvg(link),
       ]);
-      let mapHtml;
+      const widthKm = groundWidthKm(halfM, center[1]);
+      let overview;
       if (dataUrl) {
-        mapHtml = flatMapHtml(dataUrl);
+        overview = { src: dataUrl, widthKm, size: PDF_MAP_PX };
       } else {
-        mapHtml = pdfMapImageFallback(center[0], center[1], halfM, [], { circleFrac: 1 / 1.15 });
+        overview = { html: pdfMapImageFallback(center[0], center[1], halfM, [], { circleFrac: 1 / 1.15 }), widthKm };
         setPdfErr("Map composite unavailable, so the report uses a basic map.");
       }
-      const overviewNote =
-        `About ${groundWidthKm(halfM, center[1]).toFixed(0)} km across. ` +
-        `The dashed line is the ${area.radius} km circle and the red dot its centre.`;
       const fileWhere = centrePlace ? areaWhere(centrePlace) : `${center[1].toFixed(4)} ${center[0].toFixed(4)}`;
-      const rows = (area.hazards || [])
-        .map((h) => {
-          const say =
-            h.present === null
-              ? "Could not be checked."
-              : h.present
-              ? `${plural(h.count, "mapped zone")} overlap this area.`
-              : "Nothing mapped in this area.";
-          return (
-            `<tr>${pdfIconCell(h.present)}` +
-            `<td class="lab">${esc(h.label)}</td><td>${say}` +
-            `${h.note ? `<span class="note">${esc(h.note)}</span>` : ""}</td></tr>`
-          );
-        })
-        .join("");
-      const ctx = [
-        area.quakes ? `<li>Earthquakes in this area: ${esc(area.quakes.text)}</li>` : "",
-        area.radon ? `<li>Radon: ${esc(area.radon.text)}</li>` : "",
-      ].join("");
       showReport(
         `Area report, ${area.radius} km`,
-        buildReportHtml({
-          title: "Norway Hazard Map: Area Report",
-          subtitle: `Natural hazard screening within ${area.radius} km`,
-          // Lead with the place, not the coordinates. Coordinates stay in
-          // brackets so the area is still reproducible.
-          locLine:
-            `Centred on <b>${esc(areaWhere(centrePlace))}</b> ` +
-            `(${center[1].toFixed(5)}, ${center[0].toFixed(5)}), covering everything within ` +
-            `${area.radius} km. Prepared ${esc(reportStamp())}.`,
-          summaryHtml: `<h2>Hazard zones in this area</h2><table>${rows}</table>`,
-          mapsHtml: mapsSectionHtml(mapHtml, overviewNote, detailFigs),
-          tailHtml: ctx ? `<h2>Conditions and history</h2><ul>${ctx}</ul>` : "",
-          tailOnNewPage: detailFigs.length > 0,
-          sources: { warnings: false, weather: false },
+        areaReportHtml({
+          ...area,
+          lng: center[0],
+          lat: center[1],
+          place: areaWhere(centrePlace),
+          stamp: reportStamp(),
+          seaLabel: (sea && sea.scenarioLabel) || seaScenario(seaId).label,
+          overview,
+          closeups,
+          link,
+          qr,
         }),
         pdfFileTitle(`Area report ${area.radius} km`, fileWhere)
       );
