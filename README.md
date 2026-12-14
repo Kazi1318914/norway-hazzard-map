@@ -243,6 +243,19 @@ title, the URL and its own page numbers. The report defines CSS page margin
 boxes instead: the place and "Page 1 of 2" at the bottom, and an empty box at the
 top. Any defined top box, even an empty one, stops Chrome's header from printing.
 
+**Safari prints the report differently from Chrome.** Three things differ.
+WebKit cannot split a flex container across pages, so a flex column that does
+not fit moves to the next page whole; the report's lists are plain blocks for
+that reason. Safari on iOS prints about 22% larger than Chrome, measured on a
+Letter PDF from an iPhone, which pushed a clean report onto three pages; a
+rule that only iOS matches (`@supports (-webkit-touch-callout:none)`) zooms the
+report back. A print media query cannot do it, because WebKit compares print
+widths against the window rather than the paper. And WebKit ignores CSS page
+margin boxes, so Safari prints its own URL, date and page numbers instead of
+the report's footer. To check WebKit's page breaks on a Mac, print through a
+`WKWebView` with `printOperation(with:)`; set the operation's view frame to the
+paper size, or it writes pages until the disk fills.
+
 **A flood zone's return period is in the layer name, not its attributes.** The
 `gjentaksinterval` field holds the climate year on the climate-adjusted layer, so
 `Flomsone_200ar_klima` reports 2100 and reads as a 2100-year flood, which is not
