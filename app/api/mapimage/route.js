@@ -76,6 +76,12 @@ function compositeOver(dst, dw, dh, src, sw, sh, alphaMul) {
   }
 }
 
+/** Whether a decoded overlay draws anything at all, i.e. has a pixel that is not fully transparent. */
+function hasInk(png) {
+  for (let i = 3; i < png.data.length; i += 4) if (png.data[i] > 0) return true;
+  return false;
+}
+
 /** Blend a colour into one pixel at the given coverage (0..1). */
 function blendPx(data, S, x, y, rgb, cov) {
   if (cov <= 0 || x < 0 || y < 0 || x >= S || y >= S) return;
@@ -207,15 +213,25 @@ export async function GET(request) {
     }
   }
 
-  // 3. Overlays are decorative: a slow or broken one must never fail the report.
+  // 3. Overlays. A slow or broken one must not fail the whole image, but the
+  //    caller has to know, or a report prints a "Flood zones" map with no zones
+  //    on it beside a "Found" verdict. So each overlay that failed is listed in
+  //    X-Overlays-Dropped, and each that came back without a single visible
+  //    pixel in X-Overlays-Blank. A struggling server can send an empty image
+  //    just as it sends empty identify answers (lib/controls.js). A blank one
+  //    is not always a fault, since a zone can lie outside the frame, so the
+  //    caller decides what it means.
   const dropped = [];
+  const blank = [];
   if (layers.length) {
     const settled = await Promise.allSettled(layers.map((l) => fetchPng(overlayUrl(l, bbox, S), 12000)));
     settled.forEach((r, idx) => {
-      if (r.status === "fulfilled") {
-        compositeOver(out.data, out.width, out.height, r.value.data, r.value.width, r.value.height, 0.75);
-      } else {
+      if (r.status !== "fulfilled") {
         dropped.push(layers[idx].id);
+      } else if (!hasInk(r.value)) {
+        blank.push(layers[idx].id);
+      } else {
+        compositeOver(out.data, out.width, out.height, r.value.data, r.value.width, r.value.height, 0.75);
       }
     });
   }
@@ -251,11 +267,15 @@ export async function GET(request) {
     deflateLevel: 9,
   });
 
+  const complete = !dropped.length && !blank.length;
   const headers = {
     "Content-Type": "image/png",
     "Content-Length": String(buf.length),
-    "Cache-Control": "public, max-age=3600, s-maxage=86400",
+    // An image with an overlay missing must not be cached, or the CDN would
+    // hand the same incomplete map to every report of this spot for a day.
+    "Cache-Control": complete ? "public, max-age=3600, s-maxage=86400" : "no-store",
   };
   if (dropped.length) headers["X-Overlays-Dropped"] = dropped.join(",");
+  if (blank.length) headers["X-Overlays-Blank"] = blank.join(",");
   return new Response(buf, { headers });
 }
