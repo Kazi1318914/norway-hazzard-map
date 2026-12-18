@@ -5,7 +5,7 @@
 // NOTE: we query feature COUNTS (not rendered-pixel coverage) because most NVE
 // hazard layers are scale-gated (minScale) and don't render at a 50 km extent —
 // a query intersects the real geometry regardless of zoom.
-import { inNorway } from "../../../lib/norway-border";
+import { locateInNorway } from "../../../lib/norway-border";
 import { NVE_SERVICES, QUICK_CLAY_HAZARD_WHERE, SEA_DEFAULT, seaScenario } from "../../../lib/layers";
 import { CONTROLS, controlForService } from "../../../lib/controls";
 
@@ -478,7 +478,10 @@ export async function GET(request) {
   const fromMs = parseInt(searchParams.get("from"), 10) || Date.now() - 365 * 86400000;
   const seaId = searchParams.get("sea") || SEA_DEFAULT;
 
-  if (!inNorway(lng, lat)) return Response.json({ lng, lat, radius, outside: true });
+  // Islands and coastal waters are confirmed with Kartverket (lib/norway-border.js).
+  const inside = await locateInNorway(lng, lat);
+  if (inside === null) return Response.json({ error: "Could not check whether this point is in Norway. Try again." }, { status: 503 });
+  if (!inside) return Response.json({ lng, lat, radius, outside: true });
 
   const c = toMerc(lng, lat);
   const rMerc = (radius * 1000) / Math.cos((lat * Math.PI) / 180);

@@ -11,7 +11,7 @@
 // when it cannot give a real answer, and the check then reports itself as
 // unknown (inZone: null) instead of clear.
 
-import { inNorway } from "../../../lib/norway-border";
+import { locateInNorway } from "../../../lib/norway-border";
 import { NVE_SERVICES, QUICK_CLAY_HAZARD_WHERE, SEA_DEFAULT, seaScenario } from "../../../lib/layers";
 import { pointHeight } from "../../../lib/elevation";
 import { CONTROLS, controlForService } from "../../../lib/controls";
@@ -731,8 +731,12 @@ export async function GET(request) {
   const seaId = searchParams.get("sea") || SEA_DEFAULT;
 
   // Gate: this map only has Norwegian data. Outside Norway → bail early.
-  // Offline polygon check (no flaky external dependency).
-  if (!inNorway(lng, lat)) {
+  // The offline outline answers most points; islands and coastal waters it
+  // misses are confirmed with Kartverket (lib/norway-border.js). If Kartverket
+  // cannot be asked, say the lookup failed rather than "outside Norway".
+  const inside = await locateInNorway(lng, lat);
+  if (inside === null) return Response.json({ error: "Could not check whether this point is in Norway. Try again." }, { status: 503 });
+  if (!inside) {
     return Response.json({ lng, lat, outside: true });
   }
 

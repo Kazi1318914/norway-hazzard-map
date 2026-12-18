@@ -87,7 +87,8 @@ coordinates and the height under the cursor. The sidebar folds away into a
 small bar when you want the whole map, and starts folded on a phone.
 
 Clicks outside Norway say so, rather than reporting "no hazards found" and
-implying the site is safe.
+implying the site is safe. Islands, harbours and coastal waters count as
+Norway, and so do Svalbard (Bjørnøya included) and Jan Mayen.
 
 ## Data sources
 
@@ -130,7 +131,7 @@ lib/controls.js            one known-positive point per data source
 lib/report.js              the printable site and area reports
 lib/warnings.js            how today's Varsom warnings are worded
 lib/legend-swatches.json   map key symbols, made by scripts/legend-swatches.mjs
-lib/norway-border.js       offline point-in-polygon border check
+lib/norway-border.js       is a point in Norway: offline outline, then Kartverket
 ```
 
 To add or fix a hazard layer, `lib/layers.js` is the only file you need.
@@ -212,6 +213,17 @@ of Ask in Gjerdrum came back as none. Without the limit, or with an envelope
 instead of a point and distance, it answers properly. The area route spots the
 empty answer and asks for the matching ids instead, then fetches the first few
 shapes by id.
+
+**The offline border is the mainland only.** The outline in
+`lib/norway-border.js` keeps the border check free of a network call, but it
+left out Røst, Værøy, Utsira, Fedje, Træna, Myken and the harbour in Moss, so
+those clicks said "Outside Norway". A point it rejects near Norway now goes to
+Kartverket's `kommuneinfo`, which names the municipality for any Norwegian
+point, coastal waters included, and answers 404 with an HTML page for open sea
+and for Sweden, Finland and Russia. Svalbard and Jan Mayen have no municipality
+there, so they keep their boxes. If Kartverket cannot be reached, the check
+reports a failed lookup instead of "Outside Norway", since that would be wrong
+for an island.
 
 **The height service answers at sea with the depth.** Kartverket's `hoydedata`
 returns a `z` for most of the country, but what it means depends on
