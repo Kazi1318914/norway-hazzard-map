@@ -13,7 +13,7 @@
 // and (once inlined as a data: URI by the client) no network at print time.
 
 import { PNG } from "pngjs";
-import { HAZARD_LAYERS, seaScenario, seaTiles } from "../../../lib/layers";
+import { HAZARD_LAYERS, layerPartIds, layerTiles, seaScenario, seaTiles } from "../../../lib/layers";
 
 export const runtime = "nodejs"; // pngjs needs zlib + Buffer
 export const dynamic = "force-dynamic"; // reads searchParams
@@ -45,8 +45,8 @@ async function fetchPng(url, ms) {
 }
 
 /** Rewrite a HAZARD_LAYERS tile template to the size we need. */
-function overlayUrl(lyr, bbox, S) {
-  const u = new URL(lyr.tiles.replace("{bbox-epsg-3857}", bbox));
+function overlayUrl(template, bbox, S) {
+  const u = new URL(template.replace("{bbox-epsg-3857}", bbox));
   if (u.searchParams.has("size")) u.searchParams.set("size", `${S},${S}`); // NVE ArcGIS
   if (u.searchParams.has("width")) u.searchParams.set("width", String(S)); // NGU WMS
   if (u.searchParams.has("height")) u.searchParams.set("height", String(S));
@@ -221,15 +221,24 @@ export async function GET(request) {
   //    just as it sends empty identify answers (lib/controls.js). A blank one
   //    is not always a fault, since a zone can lie outside the frame, so the
   //    caller decides what it means.
+  //
+  //    A layer can draw from several services (quick clay: NVE's zones and
+  //    Statens vegvesen's areas). Each part is listed on its own, by its part
+  //    id (lib/layers.js layerPartIds), so the caller can tell which source is
+  //    missing. A layer with one part keeps its plain id.
   const dropped = [];
   const blank = [];
   if (layers.length) {
-    const settled = await Promise.allSettled(layers.map((l) => fetchPng(overlayUrl(l, bbox, S), 12000)));
-    settled.forEach((r, idx) => {
+    const parts = layers.flatMap((l) => {
+      const ids = layerPartIds(l);
+      return layerTiles(l).map((t, i) => ({ id: ids[i], url: overlayUrl(t, bbox, S) }));
+    });
+    const settled = await Promise.allSettled(parts.map((pt) => fetchPng(pt.url, 12000)));
+    settled.forEach((r, i) => {
       if (r.status !== "fulfilled") {
-        dropped.push(layers[idx].id);
+        dropped.push(parts[i].id);
       } else if (!hasInk(r.value)) {
-        blank.push(layers[idx].id);
+        blank.push(parts[i].id);
       } else {
         compositeOver(out.data, out.width, out.height, r.value.data, r.value.width, r.value.height, 0.75);
       }

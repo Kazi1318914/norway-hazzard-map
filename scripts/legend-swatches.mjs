@@ -25,6 +25,8 @@ const GIS3 = "https://gis3.nve.no/map/rest/services/Mapservices";
 const KART = "https://kart.nve.no/enterprise/rest/services";
 const FLOOD = `${GIS3}/FlomsoneKart2/MapServer`;
 const LANDSLIDE = `${KART}/Skredfaresoner3/MapServer`;
+const QUICK_CLAY = `${KART}/SkredKvikkleire2/MapServer`;
+const QUICK_CLAY_SVV = `${GIS3}/SVV_kvikkleireomrade/MapServer`;
 const SNOW = `${KART}/SnoskredAktsomhet/MapServer`;
 const ROCK = `${KART}/Fjellskred2/MapServer`;
 const RADON =
@@ -110,9 +112,11 @@ function pick(entries, label) {
   return e.png;
 }
 
-const [flood, landslide, snow, rock, radonPng, surgePng] = await Promise.all([
+const [flood, landslide, quickClay, quickClaySvv, snow, rock, radonPng, surgePng] = await Promise.all([
   getJson(`${FLOOD}/legend?f=json`),
   getJson(`${LANDSLIDE}/legend?f=json`),
+  getJson(`${QUICK_CLAY}/legend?f=json`),
+  getJson(`${QUICK_CLAY_SVV}/legend?f=json`),
   getJson(`${SNOW}/legend?f=json`),
   getJson(`${ROCK}/legend?f=json`),
   getPng(RADON),
@@ -127,6 +131,11 @@ const fKlima = nveEntries(flood, 34);
 const s100 = nveEntries(landslide, 6)[0].png;
 const s1000 = nveEntries(landslide, 7)[0].png;
 const s5000 = nveEntries(landslide, 8)[0].png;
+// Quick clay: KvikkleireFaregrad (0) by degree. The release and run-out areas
+// share a fill and differ only in their outline, so the release area stands
+// for both. Statens vegvesen's areas are layer 1 of their service.
+const qc = nveEntries(quickClay, 0);
+const qcSvv = nveEntries(quickClaySvv, 1)[0].png;
 // Snow: 1 = S3 map, 2 = S2 without forest, 3 = S2 with forest.
 const snowS3 = nveEntries(snow, 1)[0].png;
 const snowS2 = nveEntries(snow, 2)[0].png;
@@ -154,6 +163,10 @@ const swatches = {
   landslide100: flatten(s100),
   landslide1000: flatten(s1000),
   landslide5000: flatten(s5000),
+  quickClayHigh: flatten(pick(qc, "Høy (løsneområde)")),
+  quickClayMedium: flatten(pick(qc, "Middels (løsneområde)")),
+  quickClayLow: flatten(pick(qc, "Lav (løsneområde)")),
+  quickClaySvv: flatten(qcSvv),
   snowS2: flatten(snowS2),
   snowS2Forest: flatten(snowS2Forest),
   snowS3: flatten(snowS3),

@@ -1042,6 +1042,13 @@ body {
   background: #fffbeb;
   box-shadow: inset 0 0 0 1px #fde68a;
 }
+/* Possible: no mapped zone, but the hazard may be in the ground (the 2024
+   quick-clay map). Orange with a ringed icon and a "Possible" tag, so it reads
+   apart from Found (solid red) and Not checked (solid amber, "?"). */
+.hz-row.possible {
+  background: #fff7ed;
+  box-shadow: inset 0 0 0 1px #fed7aa;
+}
 .hz-ic {
   flex: none;
   display: grid;
@@ -1062,6 +1069,11 @@ body {
 .clear .hz-ic {
   background: #dcfce7;
   color: #15803d;
+}
+.possible .hz-ic {
+  background: #fff;
+  color: #c2410c;
+  box-shadow: inset 0 0 0 1.5px #ea580c;
 }
 .hz-text {
   flex: 1;
@@ -1087,6 +1099,9 @@ body {
 .unk .hz-label {
   color: #92400e;
 }
+.possible .hz-label {
+  color: #9a3412;
+}
 .hz-detail {
   font-size: 0.8rem;
   line-height: 1.42;
@@ -1099,6 +1114,17 @@ body {
   font-size: 0.74rem;
   line-height: 1.42;
   color: var(--muted);
+}
+.hz-tag {
+  margin-left: auto;
+  flex: none;
+  font-size: 0.7rem;
+  font-weight: 700;
+  color: #9a3412;
+  background: #fff;
+  box-shadow: inset 0 0 0 1px #fed7aa;
+  border-radius: 999px;
+  padding: 1px 8px;
 }
 .hz-count {
   margin-left: auto;

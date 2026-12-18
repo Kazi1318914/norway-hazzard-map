@@ -69,15 +69,34 @@ function Skeleton() {
   );
 }
 
-/** Hits first, then checks that failed, then the clear ones, each in API order. */
+/**
+ * Hits first, then the possible ones (no mapped zone, but the 2024 quick-clay
+ * map covers the spot), then checks that failed, then the clear ones, each in
+ * API order.
+ */
 function byState(list, stateOf) {
-  const rank = { hit: 0, unk: 1, clear: 2 };
+  const rank = { hit: 0, possible: 1, unk: 2, clear: 3 };
   return list
     .map((h, i) => ({ h, i, st: stateOf(h) }))
     .sort((a, b) => rank[a.st] - rank[b.st] || a.i - b.i);
 }
 
-const STATE_ICON = { hit: "alert", unk: "question", clear: "check" };
+const STATE_ICON = { hit: "alert", possible: "alert", unk: "question", clear: "check" };
+
+/** A check's state from /api/risk (inZone) or /api/area (present). */
+const siteState = (h) => (h.inZone === true ? "hit" : h.inZone === null ? "unk" : h.possible ? "possible" : "clear");
+const areaState = (h) => (h.present === true ? "hit" : h.present === null ? "unk" : h.possible ? "possible" : "clear");
+
+/** "Quick clay may be present here, though no zone is mapped." for the header. */
+function possibleNote(list, where) {
+  const names = list.map((h) => h.label);
+  if (!names.length) return null;
+  const joined = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}` : names[0];
+  return `${joined} may be present ${where}, though no zone is mapped.`;
+}
+
+/** Spelled out, since a new state cannot be read off the icon alone. */
+const POSSIBLE_TAG = <span className="hz-tag">Possible</span>;
 
 function HazardRow({ st, label, detail, note, count }) {
   return (
@@ -162,19 +181,25 @@ export function RiskCard({ risk, minimized, onToggleMin, onClose, onPdf, pdfBusy
       : risk.overall === "incomplete"
       ? "Not cleared"
       : "No mapped hazards here";
+  const maybe = possibleNote((risk.hazards || []).filter((h) => siteState(h) === "possible"), "here");
   const note =
-    risk.overall === "at-risk" && unk
-      ? `${plural(unk, "other check")} failed, so there could be more.`
-      : risk.overall === "incomplete"
-      ? `${plural(unk, "check")} could not run. The ones that ran found nothing.`
-      : null;
+    [
+      risk.overall === "at-risk" && unk
+        ? `${plural(unk, "other check")} failed, so there could be more.`
+        : risk.overall === "incomplete"
+        ? `${plural(unk, "check")} could not run. The ones that ran found no mapped zone.`
+        : null,
+      maybe,
+    ]
+      .filter(Boolean)
+      .join(" ") || null;
   const badge = <Icon name={tone === "bad" ? "alert" : tone === "unk" ? "question" : "check"} size={17} />;
 
   const w = risk.warnings;
   const hasWarn = !!(w && (w.flood || w.landslide));
   const hp = risk.height ? heightParts(risk.height) : null;
   const c = risk.context || {};
-  const rows = byState(risk.hazards || [], (h) => (h.inZone === true ? "hit" : h.inZone === null ? "unk" : "clear"));
+  const rows = byState(risk.hazards || [], siteState);
 
   return (
     <Card
@@ -222,7 +247,14 @@ export function RiskCard({ risk, minimized, onToggleMin, onClose, onPdf, pdfBusy
       <h3 className="rc-h">Hazard zones</h3>
       <ul className="hz">
         {rows.map(({ h, st }) => (
-          <HazardRow key={h.id} st={st} label={h.label} detail={h.detail} note={h.note} />
+          <HazardRow
+            key={h.id}
+            st={st}
+            label={h.label}
+            detail={h.detail}
+            note={h.note}
+            count={st === "possible" ? POSSIBLE_TAG : null}
+          />
         ))}
       </ul>
 
@@ -322,13 +354,16 @@ export function AreaCard({ area, centre, minimized, onToggleMin, onClose, onPdf,
   const list = area.hazards || [];
   const found = list.filter((h) => h.present === true).length;
   const failed = list.filter((h) => h.present === null).length;
+  const maybe = possibleNote(list.filter((h) => areaState(h) === "possible"), "in the circle");
   const note =
     (found
       ? `${found} of ${list.length} hazard types have mapped zones inside the circle.`
       : failed
       ? "No mapped zones found by the checks that ran."
-      : "No mapped hazard zones inside the circle.") + (failed ? ` ${plural(failed, "check")} failed.` : "");
-  const rows = byState(list, (h) => (h.present === true ? "hit" : h.present === null ? "unk" : "clear"));
+      : "No mapped hazard zones inside the circle.") +
+    (failed ? ` ${plural(failed, "check")} failed.` : "") +
+    (maybe ? ` ${maybe}` : "");
+  const rows = byState(list, areaState);
 
   return (
     <Card
@@ -348,8 +383,10 @@ export function AreaCard({ area, centre, minimized, onToggleMin, onClose, onPdf,
             key={h.id}
             st={st}
             label={h.label}
-            detail={st === "unk" ? "Lookup failed." : st === "clear" ? "None in this area." : null}
-            count={st === "hit" ? <span className="hz-count">{plural(h.count, "zone")}</span> : null}
+            detail={st === "unk" ? "Lookup failed." : st === "clear" ? "None in this area." : h.detail || null}
+            count={
+              st === "hit" ? <span className="hz-count">{plural(h.count, "zone")}</span> : st === "possible" ? POSSIBLE_TAG : null
+            }
           />
         ))}
       </ul>

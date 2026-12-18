@@ -12,7 +12,7 @@
 // unknown (inZone: null) instead of clear.
 
 import { inNorway } from "../../../lib/norway-border";
-import { NVE_SERVICES, SEA_DEFAULT, seaScenario } from "../../../lib/layers";
+import { NVE_SERVICES, QUICK_CLAY_HAZARD_WHERE, SEA_DEFAULT, seaScenario } from "../../../lib/layers";
 import { pointHeight } from "../../../lib/elevation";
 import { CONTROLS, controlForService } from "../../../lib/controls";
 
@@ -38,15 +38,15 @@ const CHECKS = [
   },
   {
     id: "landslide",
-    label: "Landslide & quick-clay",
-    services: [NVE_SERVICES.landslide, NVE_SERVICES.quickClay],
+    label: "Landslide",
+    services: [NVE_SERVICES.landslide],
     // Skredfaresoner3 also returns Pavirkningsomrade, the influence area of a
     // hazard study. It is square kilometres around zones of a few thousand
     // square metres, and its name slips past COVERAGE_RE, so on its own it
     // reported "inside a landslide zone" at points outside every zone (seen at
-    // 4.8973, 61.8348 in Bremanger). Only the zones and the SVV quick-clay
-    // features decide.
-    zoneRe: /^(Skredfaresone_\d+|SVV_Kvikkleire)/i,
+    // 4.8973, 61.8348 in Bremanger). Only the zones decide. Quick clay has its
+    // own check (fetchQuickClay).
+    zoneRe: /^Skredfaresone_\d+/i,
   },
   { id: "snow", label: "Snow avalanche", services: [NVE_SERVICES.snow] },
   { id: "rock", label: "Rock avalanche", services: [NVE_SERVICES.rock] },
@@ -62,7 +62,8 @@ async function arcgisJson(url) {
   return j;
 }
 
-async function identify(service, lng, lat) {
+/** `layers` is ArcGIS's own syntax: "all", or "all:0,1" for those layers only. */
+async function identify(service, lng, lat, layers = "all") {
   const d = 0.02; // ~1.5–2 km half-window for the pixel-based tolerance
   const ext = `${lng - d},${lat - d},${lng + d},${lat + d}`;
   const p = new URLSearchParams({
@@ -72,7 +73,7 @@ async function identify(service, lng, lat) {
     tolerance: "4",
     mapExtent: ext,
     imageDisplay: "600,600,96",
-    layers: "all",
+    layers,
     returnGeometry: "false",
     f: "json",
   });
@@ -142,15 +143,7 @@ function detailFor(id, hits, all) {
     }
     return parts.length ? `Inside a ${parts.join("; ")}.` : "Inside a mapped flood zone.";
   }
-  if (id === "landslide") {
-    const isClay = hits.some((r) => /kvikkleire/i.test(r._svc || ""));
-    const isSkred = hits.some((r) => /skredfaresoner/i.test(r._svc || ""));
-    if (isClay && isSkred)
-      return "Inside both a mapped quick-clay (kvikkleire) zone and a steep-terrain landslide zone. A geotechnical assessment is required here.";
-    if (isClay)
-      return "Inside a mapped quick-clay (kvikkleire) zone. A geotechnical assessment is required here.";
-    return "Inside a mapped landslide hazard zone (steep-terrain skred).";
-  }
+  if (id === "landslide") return "Inside a mapped landslide hazard zone (steep-terrain skred).";
   if (id === "snow") return "Inside a mapped snow-avalanche susceptibility area.";
   if (id === "rock") return "Inside a mapped rock-avalanche (fjellskred) zone. These zones can include tsunami run-out.";
   return "Inside a mapped hazard zone.";
@@ -168,14 +161,18 @@ function detailFor(id, hits, all) {
 // so "distance to the nearest one" is always zero and means nothing.
 // ---------------------------------------------------------------------------
 // Each check may span several services, and the distance has to span the same
-// ones. Querying only Skredfaresoner3 for "landslide" reported "nothing within
-// 5 km" at Brattora in Trondheim while 80 quick-clay polygons sat inside that
-// radius, because quick clay lives in a separate service.
+// ones. Querying only Skredfaresoner3 reported "nothing within 5 km" at
+// Brattora in Trondheim while 80 quick-clay polygons sat inside that radius,
+// because quick clay lives in separate services. The quick-clay distance
+// counts the mapped zones only: NVE's rated Lav or higher, and Statens
+// vegvesen's areas. The 2024 susceptibility map covers whole valleys, so a
+// distance to it would say little.
 const NEAREST = {
   flood: [{ service: NVE_SERVICES.flood, layer: 22 }],
-  landslide: [
-    { service: NVE_SERVICES.landslide, layer: 7 }, // Skredfaresone_1000
-    { service: NVE_SERVICES.quickClay, layer: 1 }, // SVV_Kvikkleireomr
+  landslide: [{ service: NVE_SERVICES.landslide, layer: 7 }], // Skredfaresone_1000
+  "quick-clay": [
+    { service: NVE_SERVICES.quickClay, layer: 0, where: QUICK_CLAY_HAZARD_WHERE }, // KvikkleireFaregrad
+    { service: NVE_SERVICES.quickClaySvv, layer: 1 }, // SVV_Kvikkleireomr
   ],
   snow: [{ service: NVE_SERVICES.snow, layer: 2 }],
   rock: [{ service: NVE_SERVICES.rock, layer: 8 }],
@@ -222,6 +219,7 @@ async function nearestInLayer(spec, lng, lat) {
     outFields: "",
     f: "json",
   });
+  if (spec.where) p.set("where", spec.where);
   const j = await arcgisJson(`${spec.service}/${spec.layer}/query?${p.toString()}`);
   if (!Array.isArray(j.features)) throw new Error("query answered without features");
   let best = Infinity;
@@ -261,6 +259,162 @@ function nearestPhrase({ failed, m: metres }) {
   if (metres == null) return `Nothing mapped within ${NEAREST_SEARCH_KM} km.`;
   if (metres < 950) return `The nearest mapped zone is about ${Math.max(10, Math.round(metres / 10) * 10)} m away.`;
   return `The nearest mapped zone is about ${(metres / 1000).toFixed(1)} km away.`;
+}
+
+// ---------------------------------------------------------------------------
+// Quick clay (kvikkleire).
+//
+// Three sources, read together (lib/layers.js):
+//  - NVE's mapped quick-clay zones. Each has a hazard degree, and only Lav,
+//    Middels and Høy are a hazard: a zone rated Ingen was assessed and found
+//    safe. At Ask in Gjerdrum the same point touches a Lav and an Ingen zone.
+//  - Statens vegvesen's quick-clay areas, and the boreholes where they found
+//    quick clay.
+//  - NVE's 2024 susceptibility map, which marks where quick clay may be. It
+//    covers Stavanger, Bergen's Bryggen and Havnegata 11 in Sandnes, so it is
+//    not a hazard zone. A site inside it, or next to an SVV borehole that found
+//    quick clay, is "possible": shown as its own state, and not counted in the
+//    verdict's mapped hazard zones.
+//
+// identify returns field aliases (faregrad, skrdOmrNvn, objType, NAVN), not the
+// field names the query operation uses.
+// ---------------------------------------------------------------------------
+const QC_DEGREE = { Høy: "high", Middels: "medium", Lav: "low" };
+const QC_RANK = { high: 3, medium: 2, low: 1 };
+
+function attr(r, key) {
+  const v = r.attributes && r.attributes[key];
+  return v == null || v === "Null" || v === "null" || String(v).trim() === "" ? null : String(v).trim();
+}
+const qcRated = (rs) => rs.filter((r) => r.layerId === 0 && QC_DEGREE[attr(r, "faregrad")]);
+const qcSafe = (rs) => rs.filter((r) => r.layerId === 0 && attr(r, "faregrad") === "Ingen");
+const svvAreas = (rs) => rs.filter((r) => /^SVV_Kvikkleireomr/i.test(layerNameOf(r)));
+const svvBoreholes = (rs) => rs.filter((r) => /^SVV_Kvikkleirepunkt/i.test(layerNameOf(r)));
+const qcAware = (rs) => rs.filter((r) => r.layerId === 0);
+
+const QC_SOURCES = {
+  zones: { service: NVE_SERVICES.quickClay, layers: "all:0", control: CONTROLS.quickClay, hit: qcRated },
+  svv: { service: NVE_SERVICES.quickClaySvv, layers: "all:0,1", control: CONTROLS.quickClaySvv, hit: svvAreas },
+  aware: { service: NVE_SERVICES.quickClayAware, layers: "all:0", control: CONTROLS.quickClayAware, hit: qcAware },
+};
+
+/** Whether a source still finds its own control zone (see lib/controls.js). */
+async function qcControlAnswers(src) {
+  try {
+    const rs = await identify(src.service, src.control.lng, src.control.lat, src.layers);
+    return src.hit(rs).length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/** `"Askjordet"` style name, or "" when the zone has none. */
+const quoted = (name) => (name ? ` "${name}"` : "");
+
+function quickClayZoneDetail(rated, areas) {
+  const parts = [];
+  if (rated.length) {
+    // The worst degree decides, and names the zone it belongs to.
+    const top = rated.reduce((a, b) =>
+      QC_RANK[QC_DEGREE[attr(b, "faregrad")]] > QC_RANK[QC_DEGREE[attr(a, "faregrad")]] ? b : a
+    );
+    const degree = QC_DEGREE[attr(top, "faregrad")];
+    let s = `Inside the quick-clay zone${quoted(attr(top, "skrdOmrNvn"))}, which NVE rates as ${degree} hazard`;
+    // objType UtlopOmr: the run-out area, which the debris of a slide that
+    // starts in the zone can reach. UtlosningOmr is where it would start.
+    if (attr(top, "objType") === "UtlopOmr") s += ". The site is in the zone's run-out area, which the debris of a slide can reach";
+    parts.push(s + ".");
+  }
+  if (areas.length) {
+    parts.push(`${rated.length ? "It is also inside" : "Inside"} Statens vegvesen's quick-clay area${quoted(attr(areas[0], "NAVN"))}.`);
+  }
+  return `${parts.join(" ")} A geotechnical assessment is required here.`;
+}
+
+/** The quick-clay check. Never throws: anything unexpected reads as unknown. */
+async function fetchQuickClay(lng, lat) {
+  try {
+    return await quickClayAt(lng, lat);
+  } catch {
+    return { id: "quick-clay", label: "Quick clay", inZone: null, detail: "Lookup failed (NVE not reachable).", severity: "unknown" };
+  }
+}
+
+async function quickClayAt(lng, lat) {
+  const base = { id: "quick-clay", label: "Quick clay" };
+  const unknown = (detail) => ({ ...base, inZone: null, detail, severity: "unknown" });
+  const keys = Object.keys(QC_SOURCES);
+  const settled = await Promise.allSettled(keys.map((k) => identify(QC_SOURCES[k].service, lng, lat, QC_SOURCES[k].layers)));
+  const got = Object.fromEntries(keys.map((k, i) => [k, settled[i].status === "fulfilled" ? settled[i].value : null]));
+
+  // A mapped zone stands even if another source failed.
+  const rated = got.zones ? qcRated(got.zones) : [];
+  const areas = got.svv ? svvAreas(got.svv) : [];
+  if (rated.length || areas.length) {
+    const degrees = rated.map((r) => QC_DEGREE[attr(r, "faregrad")]);
+    return {
+      ...base,
+      inZone: true,
+      detail: quickClayZoneDetail(rated, areas),
+      severity: "high",
+      degree: degrees.length ? degrees.reduce((a, b) => (QC_RANK[b] > QC_RANK[a] ? b : a)) : null,
+      // Which sources hit, so the PDF close-up knows which part of the map
+      // must show a zone (lib/layers.js partKeys).
+      sources: [rated.length ? "nve" : null, areas.length ? "svv" : null].filter(Boolean),
+    };
+  }
+  const failed = keys.filter((k) => !got[k]);
+  if (failed.length === keys.length) return unknown("Lookup failed (NVE not reachable).");
+  if (got.zones == null || got.svv == null) {
+    return unknown("Only partly checked. One of the NVE sources did not answer, so a zone could be missed.");
+  }
+  if (got.aware == null) {
+    return unknown(
+      "Only partly checked. NVE's 2024 susceptibility map did not answer, so whether quick clay may be here is unknown."
+    );
+  }
+
+  const inAware = qcAware(got.aware).length > 0;
+  const boreholes = svvBoreholes(got.svv).length > 0;
+  const safe = qcSafe(got.zones);
+  // An empty answer is only believed if the same source still finds its own
+  // control zone. A hit on the susceptibility map needs no such proof.
+  const [nearest, trusted] = await Promise.all([
+    nearestZoneM(NEAREST["quick-clay"], lng, lat),
+    Promise.all([
+      qcControlAnswers(QC_SOURCES.zones),
+      qcControlAnswers(QC_SOURCES.svv),
+      inAware ? true : qcControlAnswers(QC_SOURCES.aware),
+    ]).then((oks) => oks.every(Boolean)),
+  ]);
+  if (!trusted) return unknown(UNTRUSTED_NVE);
+
+  // Kept short: this row is the longest on page 1 of the PDF, and one line
+  // more pushed Havnegata 11 in Sandnes onto a third Letter page.
+  const possible = inAware || boreholes;
+  const lines = [];
+  if (possible) {
+    const why = [
+      inAware ? "Inside NVE's 2024 quick-clay susceptibility map" : null,
+      boreholes ? `${inAware ? "and " : ""}Statens vegvesen found quick clay in a borehole right by the site` : null,
+    ].filter(Boolean);
+    lines.push(`${why.join(", ")}, though no hazard zone is mapped here.`);
+  } else {
+    lines.push("No quick-clay hazard zone at this point, and it is outside NVE's 2024 susceptibility map.");
+  }
+  // No zone name here: the largest of these zones cover whole municipalities
+  // (1 037 km² of Kvinnherad) and are simply called "Område uten fare".
+  if (safe.length) lines.push("NVE has assessed the ground here and rates its quick-clay hazard as none.");
+  if (possible) lines.push("Quick clay may be in the ground, so have it assessed before building.");
+  lines.push(nearestPhrase(nearest));
+  return {
+    ...base,
+    inZone: false,
+    possible: possible || undefined,
+    detail: lines.join(" "),
+    severity: possible ? "possible" : "none",
+    nearestM: nearest.m,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -650,8 +804,9 @@ export async function GET(request) {
   );
 
   // Hazard checks (incl. radon) and contextual info all run in parallel.
-  const [nveHazards, radon, sea, weather, climate, quakes, warnings, height] = await Promise.all([
+  const [nveHazards, quickClay, radon, sea, weather, climate, quakes, warnings, height] = await Promise.all([
     hazardsP,
+    fetchQuickClay(lng, lat),
     fetchRadon(lng, lat),
     fetchSeaLevel(lng, lat, seaId),
     fetchWeather(lng, lat),
@@ -662,11 +817,15 @@ export async function GET(request) {
     pointHeight(lng, lat).catch(() => ({ kind: "failed", m: null })),
   ]);
 
-  const hazards = [...nveHazards, radon, sea];
+  // Quick clay sits next to landslide, so the two read together.
+  const at = nveHazards.findIndex((h) => h.id === "landslide") + 1;
+  const hazards = [...nveHazards.slice(0, at), quickClay, ...nveHazards.slice(at), radon, sea];
   const hitCount = hazards.filter((h) => h.inZone === true).length;
   // "clear" is only earned when every check answered. Otherwise the verdict is
   // "incomplete", and the client says how many checks are missing.
   const unknownCount = hazards.filter((h) => h.inZone === null).length;
+  // Not a mapped zone, so not a hit, and the verdict can still be "clear".
+  const possibleCount = hazards.filter((h) => h.possible).length;
   return Response.json({
     lng,
     lat,
@@ -674,6 +833,7 @@ export async function GET(request) {
     overall: hitCount > 0 ? "at-risk" : unknownCount > 0 ? "incomplete" : "clear",
     hitCount,
     unknownCount,
+    possibleCount,
     warnings,
     height,
     context: { weather, climate, quakes },
