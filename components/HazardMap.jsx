@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import maplibregl from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
-import { HAZARD_LAYERS, BASEMAPS, INITIAL_VIEW, SEA_DEFAULT, SEA_GROUPS, seaScenario, seaTiles } from "../lib/layers";
+import { HAZARD_LAYERS, BASEMAPS, INITIAL_VIEW, SEA_DEFAULT, SEA_GROUPS, layerPartIds, layerTiles, seaScenario, seaTiles } from "../lib/layers";
 import {
   siteReportHtml,
   areaReportHtml,
@@ -21,7 +21,10 @@ import { PortalControl, ZoomMeter, CursorReadout } from "./MapReadouts";
 import Icon from "./Icon";
 import { RiskCard, AreaCard } from "./ResultCards";
 
-const WEATHER_BEFORE = HAZARD_LAYERS[0]?.id; // overlays sit under hazard polygons
+// Hazard layers bottom first. A layer with `z: -1` (the 2024 quick-clay map,
+// which covers whole valleys) goes under the rest; the others keep list order.
+const DRAW_ORDER = [...HAZARD_LAYERS].sort((a, b) => (a.z || 0) - (b.z || 0));
+const WEATHER_BEFORE = DRAW_ORDER[0]?.id; // overlays sit under hazard polygons
 const QUAKE_STEPS = 200;
 const SPEED = { quakes: 45, snow: 700, radar: 450 }; // ms per timeline tick
 const PANEL_KEY = "nhm-panel-open"; // localStorage: "1" open, "0" closed
@@ -60,16 +63,21 @@ function buildStyle(basemapKey, visible) {
   // Attribution rides on the top source only, so it is not listed twice.
   sources.basemap = { type: "raster", tiles: base.tiles, tileSize: 256, attribution: base.attribution };
   layers.push({ id: "basemap", type: "raster", source: "basemap" });
-  for (const h of HAZARD_LAYERS) {
-    sources[h.id] = { type: "raster", tiles: [h.tiles], tileSize: 512 };
-    layers.push({
-      id: h.id,
-      type: "raster",
-      source: h.id,
-      // Below this the service only returns blank tiles (see lib/layers.js).
-      ...(h.minZoom ? { minzoom: h.minZoom } : {}),
-      paint: { "raster-opacity": 0.75 },
-      layout: { visibility: visible[h.id] ? "visible" : "none" },
+  for (const h of DRAW_ORDER) {
+    // A layer that draws from several services gets one source per service,
+    // all switched together (layerPartIds).
+    const tiles = layerTiles(h);
+    layerPartIds(h).forEach((id, i) => {
+      sources[id] = { type: "raster", tiles: [tiles[i]], tileSize: 512 };
+      layers.push({
+        id,
+        type: "raster",
+        source: id,
+        // Below this the service only returns blank tiles (see lib/layers.js).
+        ...(h.minZoom ? { minzoom: h.minZoom } : {}),
+        paint: { "raster-opacity": 0.75 },
+        layout: { visibility: visible[h.id] ? "visible" : "none" },
+      });
     });
   }
   return { version: 8, sources, layers };
@@ -144,17 +152,20 @@ const PDF_MAP_PX = 768; // must match the /api/mapimage default `size`
 /**
  * /api/risk reports hazards under its own ids (flood, landslide, snow, rock),
  * which are NOT the HAZARD_LAYERS ids used for rendering (flood-zones,
- * landslide-zones, …). Only "radon" happens to match. Map across explicitly —
- * comparing the two namespaces directly silently yields no overlays.
+ * landslide-zones, …). Map across explicitly: comparing the two namespaces
+ * directly silently yields no overlays.
  */
 const RISK_ID_TO_LAYER = {
   flood: "flood-zones",
   landslide: "landslide-zones",
   snow: "snow-avalanche",
   rock: "rock-avalanche",
+  // quick-clay, radon and sea-level use the same id on both sides; listed anyway
+  // so the mapping stays exhaustive and a missing entry is obvious. The
+  // quick-clay close-up is the zones layer: a "possible" result (the 2024
+  // susceptibility map) gets no close-up, like any check that is not a hit.
+  "quick-clay": "quick-clay",
   radon: "radon",
-  // radon and sea-level happen to use the same id on both sides; listed anyway
-  // so the mapping stays exhaustive and a missing entry is obvious.
   "sea-level": "sea-level",
 };
 
@@ -240,9 +251,11 @@ async function fetchPlaceName(lng, lat) {
  * page: { layerId, label, src, widthKm, note, size }, or, when the map cannot
  * be drawn, { layerId, label, src: null, missing } with the reason. `items`
  * are { layerId, label, centre:[lng,lat], half, note | noteFor(whereLabel),
- * needsPlace, aimed }. `aimed` says the frame is centred on a point inside a
- * zone (the site, or the area's focus point), so an overlay with nothing on it
- * there is a fault and not just a zone outside the frame.
+ * needsPlace, aimed, sources }. `aimed` says the frame is centred on a point
+ * inside a zone (the site, or the area's focus point), so an overlay with
+ * nothing on it there is a fault and not just a zone outside the frame.
+ * `sources` names the parts of a multi-source layer the hit came from (quick
+ * clay: "nve", "svv"); only those have to show ink.
  *
  * A close-up without its zones is never printed: next to a "Found" verdict, a
  * map with nothing on it reads as the opposite.
@@ -256,16 +269,29 @@ async function detailFigures(items, seaId, geoRing) {
         it.needsPlace ? fetchPlaceName(it.centre[0], it.centre[1]) : Promise.resolve(null),
       ]);
       const base = { layerId: it.layerId, label: it.label };
-      const who = (HAZARD_LAYERS.find((l) => l.id === it.layerId) || {}).provider || "The map server";
+      const lyr = HAZARD_LAYERS.find((l) => l.id === it.layerId) || { id: it.layerId };
+      const who = lyr.provider || "The map server";
+      const parts = layerPartIds(lyr);
       if (!img) return { ...base, src: null, missing: "This map could not be made, so it is left out. This does not change the result of the check." };
-      if (img.dropped.includes(it.layerId))
+      // Any part that failed: the missing one may hold the zone at the site.
+      if (parts.some((p) => img.dropped.includes(p)))
         return { ...base, src: null, missing: `The zones could not be drawn: ${who} did not answer in time. This does not change the result of the check.` };
-      if (it.aimed && img.blank.includes(it.layerId))
+      if (it.aimed && neededParts(lyr, it.sources).some((p) => img.blank.includes(p)))
         return { ...base, src: null, missing: `The zones could not be drawn: ${who} sent back an empty map. This does not change the result of the check.` };
       const note = it.noteFor ? it.noteFor(placeLabel(place, it.centre[0], it.centre[1])) : it.note;
       return { ...base, src: img.src, note, widthKm: groundWidthKm(it.half, it.centre[1]), size: PDF_DETAIL_PX };
     })
   );
+}
+
+/**
+ * The parts of a layer that must show a zone in a close-up aimed at a hit:
+ * those the hit came from (lib/layers.js partKeys), or else the first.
+ */
+function neededParts(lyr, sources) {
+  const ids = layerPartIds(lyr);
+  const want = lyr.partKeys && sources ? sources.map((k) => ids[lyr.partKeys.indexOf(k)]).filter(Boolean) : [];
+  return want.length ? want : [ids[0]];
 }
 
 /** What the app tells the user when a close-up had to be left out of a report. */
@@ -316,7 +342,9 @@ function pdfMapImageFallback(lng, lat, halfMeters, overlayIds, decor) {
     .map((id) => {
       const lyr = HAZARD_LAYERS.find((h) => h.id === id);
       return lyr
-        ? `<img class="ov" width="640" height="640" src="${esc(lyr.tiles.replace("{bbox-epsg-3857}", bbox))}" alt=""/>`
+        ? layerTiles(lyr)
+            .map((t) => `<img class="ov" width="640" height="640" src="${esc(t.replace("{bbox-epsg-3857}", bbox))}" alt=""/>`)
+            .join("")
         : "";
     })
     .join("");
@@ -778,6 +806,9 @@ export default function HazardMap() {
     map.on("error", (e) => console.warn("[map error]", e?.error?.message || e?.error || e));
     map.on("load", () => map.resize());
     map.on("zoomend", () => setZoom(map.getZoom()));
+    // A link opens the map at zoom 13 with no zoomend, and the layer list then
+    // said "the map is at 4. Zoom in to see it" over a map at 13.
+    setZoom(map.getZoom());
     map.on("click", (e) => {
       if (modeRef.current === "area") {
         startArea([e.lngLat.lng, e.lngLat.lat]);
@@ -836,7 +867,10 @@ export default function HazardMap() {
     setVisible((prev) => {
       const next = { ...prev, [id]: !prev[id] };
       const map = mapRef.current;
-      if (map && map.getLayer(id)) map.setLayoutProperty(id, "visibility", next[id] ? "visible" : "none");
+      const h = HAZARD_LAYERS.find((l) => l.id === id);
+      for (const part of h ? layerPartIds(h) : [id]) {
+        if (map && map.getLayer(part)) map.setLayoutProperty(part, "visibility", next[id] ? "visible" : "none");
+      }
       return next;
     });
   }
@@ -1021,17 +1055,17 @@ export default function HazardMap() {
       // gets a hazard map under a "No mapped hazards" verdict.
       const present = risk.hazards
         .filter((h) => h.inZone)
-        .map((h) => RISK_ID_TO_LAYER[h.id])
-        .filter((id) => id && HAZARD_LAYERS.some((l) => l.id === id));
+        .map((h) => ({ h, id: RISK_ID_TO_LAYER[h.id] }))
+        .filter(({ id }) => id && HAZARD_LAYERS.some((l) => l.id === id));
       // Latitude-correct the half-extent so 6 km means 6 km on the ground
       // (web-mercator metres shrink by cos(lat)).
       const halfPoint = 6000 / Math.cos((risk.lat * Math.PI) / 180);
-      const detailItems = present.map((id) => {
+      const detailItems = present.map(({ h, id }) => {
         const lyr = HAZARD_LAYERS.find((l) => l.id === id);
         const half = detailHalfFor(lyr, PDF_DETAIL_PX, halfPoint, risk.lat);
         // No caption: the scale bar gives the size, and the maps page says the
         // red dot is the site. Aimed: the site is inside this zone.
-        return { layerId: id, label: lyr.label, centre: [risk.lng, risk.lat], half, aimed: true };
+        return { layerId: id, label: lyr.label, centre: [risk.lng, risk.lat], half, aimed: true, sources: h.sources };
       });
       const link = mapLink(window.location.origin, { lng: risk.lng, lat: risk.lat, sea: seaId });
       // The overview is a plain location map, and the close-ups show each
@@ -1116,6 +1150,7 @@ export default function HazardMap() {
             // Aimed at a point on a zone. Without a focus the frame sits on the
             // circle's centre, where the zone may well be out of view.
             aimed: !!h.focus,
+            sources: h.focus && h.focus.source ? [h.focus.source] : null,
             noteFor: (where) =>
               (h.focus
                 ? `About ${span} km across, ${where}. This is a close-up, not the whole circle.`

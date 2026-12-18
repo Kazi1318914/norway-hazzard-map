@@ -24,13 +24,21 @@ Then open http://localhost:3000.
 
 ## What it does
 
-Search an address or click the map, and you get a verdict for six hazard types
+Search an address or click the map, and you get a verdict for seven hazard types
 at that exact point, plus the ground height, today's official warning level for
 the county, the current weather, yearly rainfall and nearby earthquake history.
 
 When a hazard misses, the report says by how much. "No flood zone here" and "no
 flood zone here, the nearest is 350 m away" are very different facts about a
 plot, and only one of them is worth acting on.
+
+Quick clay can also come back as "Possible". NVE's 2024 susceptibility map marks
+where quick clay may be in the ground, judged from marine deposits and terrain,
+and it covers much of the lowlands, Stavanger and Bergen's Bryggen included. A
+site inside it with no mapped zone, or next to a borehole where Statens vegvesen
+found quick clay, gets that third answer. It is listed with the advice to have
+the ground assessed before building, but it is not counted as a hazard zone in
+the verdict.
 
 The result opens in a card beside the map rather than over it, so the spot you
 clicked stays in view, and the hazards that were found are listed first. On a
@@ -44,9 +52,9 @@ Either report can be exported to PDF. It opens in an overlay and hands itself to
 the browser's print dialog, so Save as PDF is the whole flow and there is no
 pop-up to unblock. The report looks like the result card: a header coloured by
 the verdict, tiles for the coordinates, ground height, today's warnings and the
-surge scenario, and the checks with the hazards found first. The first page also
-carries a small location map and the conditions, so it answers the question on
-its own, and a clean site usually fits on one A4 page. Page 2 has a close-up for
+surge scenario, and the checks with the hazards found first. Beside the checks
+sit a small location map and, under it, the conditions, so the first page answers
+the question on its own, and a clean site usually fits on one A4 page. Page 2 has a close-up for
 each hazard that was found, each with a scale bar and a key to the provider's own
 map symbols, then the data sources. Every page is numbered.
 
@@ -67,7 +75,7 @@ and a climate year, and the whole report re-scores against it. A site in Sandnes
 sits above today's 200-year surge and inside the same surge once 2100 sea level
 rise is added, which is the difference TEK17 expects you to plan for.
 
-On the map itself you can toggle the six hazard layers plus live precipitation
+On the map itself you can toggle the eight hazard layers plus live precipitation
 radar, satellite snow cover and recorded earthquakes. The radar, snow and
 earthquake layers each have their own timeline, so you can scrub the radar
 through the last two hours while earthquakes sit parked in 1994.
@@ -85,7 +93,9 @@ implying the site is safe.
 
 | Layer | Source |
 | --- | --- |
-| Flood zones, landslide and quick clay, snow avalanche, rock avalanche | NVE (`kart.nve.no`, `gis3.nve.no`) |
+| Flood zones, landslide, snow avalanche, rock avalanche | NVE (`kart.nve.no`, `gis3.nve.no`) |
+| Quick-clay zones and the 2024 quick-clay susceptibility map | NVE (`kart.nve.no`) |
+| Quick-clay areas and boreholes from road projects | Statens vegvesen, published by NVE (`gis3.nve.no`) |
 | Radon susceptibility | NGU (`geo.ngu.no`) |
 | Storm surge and sea level rise | Kartverket (`wms.geonorge.no`, `wfs.geonorge.no`) |
 | Ground height | Kartverket (`ws.geonorge.no/hoydedata`) |
@@ -102,7 +112,7 @@ implying the site is safe.
 ```
 app/
   page.js, layout.js, globals.css   page shell and all styling
-  api/risk/          point verdict: 6 hazards + warnings + weather/quakes
+  api/risk/          point verdict: 7 hazards + warnings + weather/quakes
   api/area/          circle screening: zone counts, quakes, radon sampling
   api/elevation/     height at one point, for the cursor readout
   api/mapimage/      flattens base map + overlays into one PNG for the PDF
@@ -166,9 +176,9 @@ a blank PNG unless you pass `layers=show:<ids>`. `Skredfaresoner3` renders
 without it, but then it also draws its study-area outlines, which look like
 hazards on a map, so it gets an explicit list too.
 
-**NVE layers are scale gated.** Flood and landslide stop drawing above 1:160 000,
-rock avalanche above 1:320 000, and snow avalanche and storm surge above
-1:80 000, so a wide extent returns an empty image even where the data exists.
+**NVE layers are scale gated.** Flood, landslide and quick clay stop drawing
+above 1:160 000, rock avalanche above 1:320 000, and snow avalanche, the 2024
+quick-clay map and storm surge above 1:80 000, so a wide extent returns an empty image even where the data exists.
 The servers work that scale out in Web Mercator metres with no correction for
 latitude, so a 512 px tile at zoom z is always 1:295 828 764 / 2^z. Flood
 therefore first draws at zoom 11, not the zoom 9 you get by allowing for
@@ -185,6 +195,23 @@ the country including open sea. Counting those makes every click report an
 avalanche risk. `Skredfaresoner3` also has `Pavirkningsomrade`, a study's
 influence area, which spans square kilometres around zones of a few thousand
 square metres. So the landslide check only counts `Skredfaresone_*` layers.
+
+**Quick clay has degrees, and some zones are safe.** Each of NVE's quick-clay
+zones is rated Ingen, Lav, Middels or Høy, and Ingen means the zone was assessed
+and found not to be a hazard. The largest Ingen zones cover whole municipalities
+(1 037 km² of Kvinnherad, named "Område uten fare"), so counting every zone
+would flag them all. The checks, the area counts, the distance and the map all
+filter on `faregrad`. The point lookup reads the fields through `identify`,
+which returns their aliases (`faregrad`, `skrdOmrNvn`, `objType`), not the field
+names the `query` operation uses (`skredomrnavn`, `objekttype`).
+
+**One NVE layer will not page a circle query.** Ask `SkredKvikkleire2` for the
+zones within a distance of a point with `resultRecordCount` set, and it answers
+with no features and `exceededTransferLimit: true`, so the 172 zones within 5 km
+of Ask in Gjerdrum came back as none. Without the limit, or with an envelope
+instead of a point and distance, it answers properly. The area route spots the
+empty answer and asks for the matching ids instead, then fetches the first few
+shapes by id.
 
 **The height service answers at sea with the depth.** Kartverket's `hoydedata`
 returns a `z` for most of the country, but what it means depends on

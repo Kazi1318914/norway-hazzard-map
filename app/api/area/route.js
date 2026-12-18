@@ -6,13 +6,13 @@
 // hazard layers are scale-gated (minScale) and don't render at a 50 km extent —
 // a query intersects the real geometry regardless of zoom.
 import { inNorway } from "../../../lib/norway-border";
-import { NVE_SERVICES, SEA_DEFAULT, seaScenario } from "../../../lib/layers";
+import { NVE_SERVICES, QUICK_CLAY_HAZARD_WHERE, SEA_DEFAULT, seaScenario } from "../../../lib/layers";
 import { CONTROLS, controlForService } from "../../../lib/controls";
 
 // One queryable hazard-polygon layer per map hazard layer.
 const HAZARDS = [
   { id: "flood", label: "Flood", service: NVE_SERVICES.flood, layer: 22 }, // Flomsone_200ar
-  { id: "landslide", label: "Landslide & quick-clay", service: NVE_SERVICES.landslide, layer: 7 }, // Skredfaresone_1000
+  { id: "landslide", label: "Landslide", service: NVE_SERVICES.landslide, layer: 7 }, // Skredfaresone_1000
   { id: "snow", label: "Snow avalanche", service: NVE_SERVICES.snow, layer: 2 }, // S2 aktsomhet
   { id: "rock", label: "Rock avalanche", service: NVE_SERVICES.rock, layer: 8 }, // Faresoner_fjellskred_sammensat
 ];
@@ -87,6 +87,10 @@ function circleQueryUrl(h, lng, lat, radiusKm, extra) {
     units: "esriSRUnit_Meter",
     spatialRel: "esriSpatialRelIntersects",
     f: "json",
+    // A layer can be narrowed to the features that are a hazard: quick clay
+    // leaves out the zones NVE rates as no hazard. The focus and the control
+    // count go through here too, so they are narrowed the same way.
+    ...(h.where ? { where: h.where } : {}),
     ...extra,
   });
   return `${h.service}/${h.layer}/query?${p.toString()}`;
@@ -104,17 +108,17 @@ function circleQueryUrl(h, lng, lat, radiusKm, extra) {
  */
 async function focusOf(h, lng, lat, radiusKm) {
   try {
-    const r = await fetch(
-      circleQueryUrl(h, lng, lat, radiusKm, {
-        resultRecordCount: "8",
-        returnGeometry: "true",
-        outSR: "4326",
-        maxAllowableOffset: "0.0004", // ~40 m, in outSR degrees
-        outFields: "",
-      }),
-      { signal: AbortSignal.timeout(20000) }
-    );
-    const feats = (await r.json()).features || [];
+    const shape = { returnGeometry: "true", outSR: "4326", maxAllowableOffset: "0.0004", outFields: "" }; // ~40 m, in outSR degrees
+    const r = await fetch(circleQueryUrl(h, lng, lat, radiusKm, { resultRecordCount: "8", ...shape }), {
+      signal: AbortSignal.timeout(20000),
+    });
+    const j = await r.json();
+    let feats = j.features || [];
+    // NVE's quick-clay zones (SkredKvikkleire2) answer a circle query that has a
+    // record limit with no features and exceededTransferLimit: 172 zones within
+    // 5 km of Ask came back as none. Ask for the ids instead, then the first
+    // eight shapes by id.
+    if (!feats.length && j.exceededTransferLimit) feats = await firstShapesById(h, lng, lat, radiusKm, shape);
     const rings = [];
     for (const f of feats) {
       for (const ring of (f.geometry && f.geometry.rings) || []) {
@@ -125,6 +129,18 @@ async function focusOf(h, lng, lat, radiusKm) {
   } catch {
     return null;
   }
+}
+
+/** Up to eight features in the circle, fetched by id. See focusOf. */
+async function firstShapesById(h, lng, lat, radiusKm, shape) {
+  const ids = await (
+    await fetch(circleQueryUrl(h, lng, lat, radiusKm, { returnIdsOnly: "true" }), { signal: AbortSignal.timeout(20000) })
+  ).json();
+  const first = (ids.objectIds || []).slice(0, 8);
+  if (!first.length) return [];
+  const p = new URLSearchParams({ objectIds: first.join(","), f: "json", ...shape });
+  const j = await (await fetch(`${h.service}/${h.layer}/query?${p.toString()}`, { signal: AbortSignal.timeout(20000) })).json();
+  return j.features || [];
 }
 
 /** A count query's number, or null when the service did not really answer. */
@@ -152,7 +168,7 @@ async function zeroIsReal(h) {
   }
 }
 
-async function countInCircle(h, lng, lat, radiusKm) {
+async function countInCircle(h, lng, lat, radiusKm, { aim = true } = {}) {
   try {
     // Count and focus run concurrently so the extra lookup does not slow the
     // interactive card.
@@ -160,7 +176,7 @@ async function countInCircle(h, lng, lat, radiusKm) {
       fetch(circleQueryUrl(h, lng, lat, radiusKm, { returnCountOnly: "true" }), {
         signal: AbortSignal.timeout(20000),
       }),
-      focusOf(h, lng, lat, radiusKm),
+      aim ? focusOf(h, lng, lat, radiusKm) : null,
     ]);
     // A missing service answers 200 with an `error` body and no count. Both
     // that and an HTTP error leave count null, and present must then be null
@@ -173,6 +189,109 @@ async function countInCircle(h, lng, lat, radiusKm) {
   } catch {
     return { id: h.id, label: h.label, count: null, present: null, focus: null };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Quick clay: three sources, as in the point check (app/api/risk/route.js).
+// NVE's zones rated Lav or higher and Statens vegvesen's areas are the mapped
+// zones, counted together. NVE's 2024 susceptibility map only makes the row
+// "possible", and only when the circle holds no mapped zone. Within 50 km of
+// Lillestrøm it has 7 592 polygons, so it would otherwise mark nearly every
+// circle in the lowlands.
+// ---------------------------------------------------------------------------
+const QC_ZONES = { id: "quick-clay", label: "Quick clay", service: NVE_SERVICES.quickClay, layer: 0, where: QUICK_CLAY_HAZARD_WHERE };
+const QC_SVV = { id: "quick-clay", label: "Quick clay", service: NVE_SERVICES.quickClaySvv, layer: 1 };
+const QC_AWARE = { id: "quick-clay", label: "Quick clay", service: NVE_SERVICES.quickClayAware, layer: 0 };
+const QC_DEGREE = { Høy: "high", Middels: "medium", Lav: "low" };
+
+/** NVE's zones in the circle by degree, { high, medium, low }, or null. */
+async function degreesInCircle(lng, lat, radiusKm) {
+  try {
+    const stats = [{ statisticType: "count", onStatisticField: "objectid", outStatisticFieldName: "n" }];
+    const r = await fetch(
+      circleQueryUrl(QC_ZONES, lng, lat, radiusKm, {
+        groupByFieldsForStatistics: "faregrad",
+        outStatistics: JSON.stringify(stats),
+      }),
+      { signal: AbortSignal.timeout(20000) }
+    );
+    const j = r.ok ? await r.json() : {};
+    if (!Array.isArray(j.features)) return null;
+    const out = { high: 0, medium: 0, low: 0 };
+    for (const f of j.features) {
+      const k = QC_DEGREE[String((f.attributes || {}).faregrad || "").trim()];
+      if (k) out[k] += Number(f.attributes.n) || 0;
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/** "30 high, 80 medium and 62 low-hazard zones mapped by NVE" style text. */
+function degreeText(d, total) {
+  const parts = [["high", d.high], ["medium", d.medium], ["low", d.low]].filter(([, n]) => n > 0).map(([k, n]) => `${n} ${k}`);
+  if (!parts.length) return null;
+  const list = parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts[parts.length - 1]}` : parts[0];
+  return `${list}-hazard zone${total === 1 ? "" : "s"} mapped by NVE`;
+}
+
+/** Whichever focus is nearer the centre; a focus at the centre wins. */
+function nearerFocus(a, b, lng, lat) {
+  if (!a || !b) return a || b || null;
+  if (a.atCentre || b.atCentre) return a.atCentre ? a : b;
+  const kx = 111.32 * Math.cos((lat * Math.PI) / 180);
+  const d = (f) => Math.hypot((f.lng - lng) * kx, (f.lat - lat) * 110.57);
+  return d(a) <= d(b) ? a : b;
+}
+
+async function quickClayInCircle(lng, lat, radiusKm) {
+  const base = { id: "quick-clay", label: "Quick clay" };
+  const [zones, svv, aware, degrees] = await Promise.all([
+    countInCircle(QC_ZONES, lng, lat, radiusKm),
+    countInCircle(QC_SVV, lng, lat, radiusKm),
+    countInCircle(QC_AWARE, lng, lat, radiusKm, { aim: false }),
+    degreesInCircle(lng, lat, radiusKm),
+  ]);
+  // Mapped zones in the circle stand even if the other source failed.
+  if (zones.present || svv.present) {
+    const lines = [];
+    const s = (n) => (n === 1 ? "" : "s");
+    const nve = zones.present
+      ? (degrees && degreeText(degrees, zones.count)) || `${zones.count} quick-clay zone${s(zones.count)} mapped by NVE`
+      : null;
+    const roads = svv.present ? `${svv.count} quick-clay area${s(svv.count)} mapped by Statens vegvesen` : null;
+    const one = !(nve && roads) && (zones.count || svv.count) === 1;
+    lines.push(`${[nve, roads].filter(Boolean).join(", and ")} ${one ? "reaches" : "reach"} into the circle.`);
+    if (zones.present == null) lines.push("NVE's own zones could not be counted.");
+    if (svv.present == null) lines.push("Statens vegvesen's areas could not be counted.");
+    return {
+      ...base,
+      count: (zones.count || 0) + (svv.count || 0),
+      present: true,
+      detail: lines.join(" "),
+      // Tagged with its source, so the close-up checks that part of the map.
+      focus: nearerFocus(
+        zones.focus && { ...zones.focus, source: "nve" },
+        svv.focus && { ...svv.focus, source: "svv" },
+        lng,
+        lat
+      ),
+    };
+  }
+  if (zones.present == null || svv.present == null || aware.present == null) {
+    return { ...base, count: null, present: null, focus: null };
+  }
+  return {
+    ...base,
+    count: 0,
+    present: false,
+    possible: aware.present || undefined,
+    detail: aware.present
+      ? "No quick-clay hazard zone in the circle, but NVE's 2024 susceptibility map covers part of it, so quick clay may be in the ground there."
+      : null,
+    focus: null,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -365,12 +484,22 @@ export async function GET(request) {
   const rMerc = (radius * 1000) / Math.cos((lat * Math.PI) / 180);
   const ext = `${c.x - rMerc},${c.y - rMerc},${c.x + rMerc},${c.y + rMerc}`;
 
-  const [quakes, radon, sea, ...hazards] = await Promise.all([
+  const [quakes, radon, sea, quickClay, ...hazards] = await Promise.all([
     fetchAreaQuakes(lng, lat, radius, fromMs),
     fetchAreaRadon(lng, lat, radius),
     seaInCircle(lng, lat, radius, seaId),
+    quickClayInCircle(lng, lat, radius),
     ...HAZARDS.map((h) => countInCircle(h, lng, lat, radius)),
   ]);
+  // Quick clay sits next to landslide, as in the point check.
+  const at = hazards.findIndex((h) => h.id === "landslide") + 1;
 
-  return Response.json({ lng, lat, radius, quakes, radon, hazards: [...hazards, sea] });
+  return Response.json({
+    lng,
+    lat,
+    radius,
+    quakes,
+    radon,
+    hazards: [...hazards.slice(0, at), quickClay, ...hazards.slice(at), sea],
+  });
 }
